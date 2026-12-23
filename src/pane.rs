@@ -49,7 +49,8 @@ pub use self::terminal::InputState;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
     TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
-    TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalWordMotion,
+    TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalViewSnapshot,
+    TerminalViewState, TerminalViewVersion, TerminalWordMotion,
 };
 pub use self::{
     state::PaneState,
@@ -1530,6 +1531,12 @@ enum PaneRuntimeIo {
     },
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Foreground group questions this thread asked PTY actors.
+    static PTY_GROUP_QUERIES: Cell<usize> = const { Cell::new(0) };
+}
+
 impl PaneRuntimeIo {
     fn shutdown(&self) {
         match self {
@@ -1552,6 +1559,8 @@ impl PaneRuntimeIo {
 
     #[cfg(unix)]
     fn foreground_process_group_id(&self) -> Option<u32> {
+        #[cfg(test)]
+        PTY_GROUP_QUERIES.with(|queries| queries.set(queries.get() + 1));
         match self {
             PaneRuntimeIo::Actor(actor) => actor.foreground_process_group_id(),
             #[cfg(test)]
@@ -3518,6 +3527,18 @@ impl PaneRuntime {
         self.terminal.synchronized_output_state()
     }
 
+    pub(crate) fn view_state(&self) -> Option<TerminalViewState> {
+        self.terminal.view_state()
+    }
+
+    pub(crate) fn render_view(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+    ) -> Option<TerminalViewSnapshot> {
+        self.terminal.render_view(frame, area)
+    }
+
     pub fn visible_text(&self) -> String {
         self.terminal.visible_text()
     }
@@ -3865,19 +3886,19 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);
-            let shell_cwd = absolute_process_cwd(pid);
-            let foreground_pgid = self
-                .io
-                .foreground_process_group_id()
-                .or_else(|| crate::platform::foreground_process_group_id(pid));
+            // The OS answers without a round trip to the PTY actor thread, which
+            // every pane listing and shell snapshot would otherwise wait for.
+            let foreground_pgid = crate::platform::foreground_process_group_id(pid)
+                .or_else(|| self.io.foreground_process_group_id());
             let leader_cwd = foreground_pgid.and_then(absolute_process_cwd);
 
             // The group leader's cwd is authoritative (issue #3270): a helper
             // process that chdirs elsewhere inside the same foreground group
             // must not override it. Scan other members only when the leader's
             // cwd cannot be read at all.
-            leader_cwd
-                .or_else(|| foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref()))
+            leader_cwd.or_else(|| {
+                foreground_member_cwd_different_from_shell(pid, absolute_process_cwd(pid).as_ref())
+            })
         }
 
         #[cfg(not(unix))]
@@ -3963,6 +3984,16 @@ impl PaneRuntime {
             .ghostty
             .scroll_metrics_reads
             .load(Ordering::Relaxed)
+    }
+
+    /// Applies the Windows cursor policy to this terminal on every platform.
+    pub(crate) fn test_enable_cursor_settle(&self) {
+        self.terminal.ghostty.test_enable_cursor_settle();
+    }
+
+    /// How many times this terminal's screen was actually drawn.
+    pub(crate) fn test_view_renders(&self) -> usize {
+        self.terminal.ghostty.view_renders.load(Ordering::Relaxed)
     }
 
     pub(crate) fn test_contend_during_dirty_collection(
@@ -4095,6 +4126,53 @@ impl PaneRuntime {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_cwd_asks_the_pty_only_when_the_os_does_not_know_the_group() {
+        let dir = std::env::temp_dir().join(format!("herdr-fg-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let (events, _events_rx) = mpsc::channel(64);
+        let runtime = PaneRuntime::spawn_argv_command(
+            PaneId::from_raw(1),
+            24,
+            80,
+            std::env::temp_dir(),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "cd \"$0\" && exec sleep 60".into(),
+                dir.display().to_string(),
+            ],
+            &PaneLaunchEnv::default(),
+            AgentDetection::Disabled,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while runtime.foreground_cwd().as_deref() != Some(dir.as_path()) {
+            assert!(std::time::Instant::now() < deadline, "leader directory");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        PTY_GROUP_QUERIES.with(|queries| queries.set(0));
+        assert_eq!(runtime.foreground_cwd().as_deref(), Some(dir.as_path()));
+        assert_eq!(PTY_GROUP_QUERIES.with(Cell::get), 0);
+
+        // Without a usable child pid only the PTY can name the group.
+        let pid = runtime.child_pid.swap(0, Ordering::AcqRel);
+        assert_eq!(runtime.foreground_cwd().as_deref(), Some(dir.as_path()));
+        assert_eq!(PTY_GROUP_QUERIES.with(Cell::get), 1);
+        runtime.child_pid.store(pid, Ordering::Release);
+        runtime.shutdown();
+        let _ = std::fs::remove_dir(dir);
+    }
 
     #[tokio::test]
     async fn unidentified_text_cache_tracks_runtime_mutations_not_viewport_scroll() {

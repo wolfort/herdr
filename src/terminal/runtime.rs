@@ -360,6 +360,19 @@ impl TerminalRuntime {
         self.0.synchronized_output_state()
     }
 
+    pub(crate) fn view_state(&self) -> Option<crate::pane::TerminalViewState> {
+        self.0.view_state()
+    }
+
+    /// Draws one coherent frame; `None` while synchronized output is active.
+    pub(crate) fn render_view(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+    ) -> Option<crate::pane::TerminalViewSnapshot> {
+        self.0.render_view(frame, area)
+    }
+
     pub fn visible_text(&self) -> String {
         self.0.visible_text()
     }
@@ -613,6 +626,14 @@ impl TerminalRuntime {
     #[cfg(unix)]
     pub(crate) async fn test_wait_for_detection_reads(&self, expected: usize) {
         self.0.test_wait_for_detection_reads(expected).await;
+    }
+
+    pub(crate) fn test_enable_cursor_settle(&self) {
+        self.0.test_enable_cursor_settle();
+    }
+
+    pub(crate) fn test_view_renders(&self) -> usize {
+        self.0.test_view_renders()
     }
 
     pub(crate) fn test_scroll_metrics_reads(&self) -> usize {

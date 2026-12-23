@@ -74,7 +74,6 @@ fn wait_for_socket(path: &Path, timeout: Duration) {
     panic!("socket did not appear at {}", path.display());
 }
 
-#[cfg(target_os = "linux")]
 fn wait_for_path(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -105,7 +104,6 @@ fn spawn_herdr_with_path(
     )
 }
 
-#[cfg(target_os = "linux")]
 fn spawn_herdr_with_shell(
     config_home: &Path,
     runtime_dir: &Path,
@@ -982,6 +980,75 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
     assert_eq!(
         split["result"]["pane"]["cwd"],
         foreground.display().to_string()
+    );
+
+    cleanup_spawned_herdr(child, base);
+}
+
+#[test]
+fn foreground_cwd_prefers_the_group_leader_and_survives_without_one() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let leader = base.join("leader");
+    let helper = base.join("helper");
+    fs::create_dir_all(&leader).unwrap();
+    fs::create_dir_all(&helper).unwrap();
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let child = spawn_herdr_with_shell(
+        &base.join("config"),
+        &runtime_dir,
+        &socket_path,
+        "/bin/bash",
+    );
+    wait_for_socket(&socket_path, Duration::from_secs(10));
+    let request = |method: &str, params: serde_json::Value| {
+        send_request(
+            &socket_path,
+            &serde_json::json!({"id": "cwd", "method": method, "params": params}).to_string(),
+        )
+    };
+    let created = request("workspace.create", serde_json::json!({"cwd": base}));
+    let pane_id = created["result"]["root_pane"]["pane_id"].clone();
+    let foreground_cwd_while = |command: String, marker: &Path| {
+        request(
+            "pane.send_input",
+            serde_json::json!({"pane_id": pane_id, "text": command, "keys": ["Enter"]}),
+        );
+        wait_for_path(marker, Duration::from_secs(20));
+        request("pane.get", serde_json::json!({"pane_id": pane_id}))["result"]["pane"]
+            ["foreground_cwd"]
+            .clone()
+    };
+
+    // Issue #3270: a helper in the leader's group does not override the leader.
+    let marker = base.join("helper-ready");
+    let command = format!(
+        "/bin/sh -c 'cd {} && (cd {} && touch {} && exec sleep 60) & cd {} && wait'",
+        leader.display(),
+        helper.display(),
+        marker.display(),
+        leader.display(),
+    );
+    assert_eq!(
+        foreground_cwd_while(command, &marker),
+        leader.canonicalize().unwrap().display().to_string()
+    );
+    request(
+        "pane.send_keys",
+        serde_json::json!({"pane_id": pane_id, "keys": ["ctrl+c"]}),
+    );
+
+    // The pipeline's leader is gone, so a remaining member names the directory.
+    let marker = base.join("member-ready");
+    let command = format!(
+        "true | (cd {} && sleep 1 && touch {} && exec sleep 60)",
+        helper.display(),
+        marker.display()
+    );
+    assert_eq!(
+        foreground_cwd_while(command, &marker),
+        helper.canonicalize().unwrap().display().to_string()
     );
 
     cleanup_spawned_herdr(child, base);

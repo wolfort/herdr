@@ -508,9 +508,8 @@ fn render_popup_surface(
     };
     let runtime = app.terminal_runtimes.get(&popup.terminal_id)?;
     let content_area = Rect::new(0, 0, geometry.inner.width, geometry.inner.height);
-    let (buffer, cursor) =
-        crate::server::render_stream::render_terminal_virtual(runtime, content_area);
-    let hyperlinks = runtime.visible_hyperlinks(content_area);
+    // The caller defers the whole surface when the popup is synchronizing.
+    let view = crate::server::render_stream::render_terminal_view(runtime, content_area)?;
     let title = app
         .state
         .terminals
@@ -530,7 +529,11 @@ fn render_popup_surface(
         title,
         width: popup.width.map(client_popup_size),
         height: popup.height.map(client_popup_size),
-        frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
+        frame: FrameData::from_ratatui_buffer_with_hyperlinks(
+            &view.buffer,
+            view.cursor,
+            &view.hyperlinks,
+        ),
         mouse_reporting: runtime.mouse_reporting_enabled(),
         sgr_pixel_mouse: runtime.sgr_pixel_mouse_enabled(),
         pixel_width,

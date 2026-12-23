@@ -105,10 +105,13 @@ pub(crate) struct CursorPositionSettleState {
     /// so they are held for the max window before being shown. Ordinary caret
     /// steps are small and same-row, and settle on the normal window.
     candidate_jump: bool,
+    /// Whether `take_elapsed_hold` already announced the current candidate.
+    hold_elapsed_taken: bool,
 }
 
 impl CursorPositionSettleState {
     pub(crate) fn observe(&mut self, current: Option<TerminalCursorState>, now: Instant) {
+        self.hold_elapsed_taken = false;
         // A return to the caret's position or row ends the redraw hold, even
         // when typing advanced its column. Otherwise the accumulated typing
         // deadline can settle a later repair cell and anchor redraws there.
@@ -196,14 +199,7 @@ impl CursorPositionSettleState {
         let Some(candidate) = self.candidate else {
             return Some(current);
         };
-        let candidate_since = self.candidate_since.unwrap_or(now);
-        let pending_since = self.pending_since.unwrap_or(now);
-        // A jump-shaped candidate is treated as a redraw park until proven
-        // otherwise, so it waits for the max window. An ordinary caret step only
-        // waits the normal settle window; the max hold bounds either case.
-        if now.duration_since(candidate_since) >= self.candidate_hold()
-            || now.duration_since(pending_since) >= CURSOR_POSITION_MAX_HOLD
-        {
+        if self.hold_elapsed(now) {
             return Some(TerminalCursorState {
                 visible: current.visible && candidate.visible,
                 shape: current.shape,
@@ -223,6 +219,25 @@ impl CursorPositionSettleState {
                 shape: current.shape,
                 ..candidate
             }))
+    }
+
+    // A jump-shaped candidate is treated as a redraw park until proven
+    // otherwise, so it waits for the max window. An ordinary caret step only
+    // waits the normal settle window; the max hold bounds either case.
+    fn hold_elapsed(&self, now: Instant) -> bool {
+        let candidate_since = self.candidate_since.unwrap_or(now);
+        let pending_since = self.pending_since.unwrap_or(now);
+        now.duration_since(candidate_since) >= self.candidate_hold()
+            || now.duration_since(pending_since) >= CURSOR_POSITION_MAX_HOLD
+    }
+
+    /// True once per held candidate, when time alone made it the reported cursor.
+    pub(crate) fn take_elapsed_hold(&mut self, now: Instant) -> bool {
+        if self.hold_elapsed_taken || !self.pending() || !self.hold_elapsed(now) {
+            return false;
+        }
+        self.hold_elapsed_taken = true;
+        true
     }
 
     pub(crate) fn pending(&self) -> bool {

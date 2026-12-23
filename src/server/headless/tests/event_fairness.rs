@@ -70,6 +70,54 @@ fn external_server_events_yield_with_backlog_and_preserve_fifo() {
 }
 
 #[test]
+fn waiting_client_events_end_an_api_batch_without_starving_it() {
+    let mut server = test_headless_server();
+    let responses = queue_requests(&mut server, EXTERNAL_EVENT_DRAIN_LIMIT);
+    let (sender, receiver) = mpsc::channel(4);
+    server.server_event_rx = receiver;
+    // A client that keeps sending cannot stop the queue, only shorten batches.
+    for answered in 1..=3 {
+        sender
+            .try_send(ServerEvent::ClientDisconnected { client_id: 7 })
+            .unwrap();
+        server.drain_api_requests_with_shutdown_check();
+        assert_eq!(responses.try_iter().count(), 1);
+        assert_eq!(
+            server.app.api_rx.len(),
+            EXTERNAL_EVENT_DRAIN_LIMIT - answered
+        );
+        server.drain_server_events();
+        assert!(server.server_event_rx.is_empty());
+    }
+    server.drain_api_requests_with_shutdown_check();
+    assert!(server.app.api_rx.is_empty());
+    assert_eq!(responses.try_iter().count(), EXTERNAL_EVENT_DRAIN_LIMIT - 3);
+}
+
+#[test]
+fn a_due_visible_frame_ends_an_api_batch_once_per_render_interval() {
+    let mut server = test_headless_server();
+    let responses = queue_requests(&mut server, EXTERNAL_EVENT_DRAIN_LIMIT);
+    let pane_id = crate::layout::PaneId::from_raw(1);
+    server
+        .app
+        .render_dirty
+        .set_immediate_pty_sources(HashSet::from([pane_id]));
+    server.app.render_dirty.request_pty(pane_id);
+    server.drain_api_requests_with_shutdown_check();
+    assert_eq!(responses.try_iter().count(), 1);
+
+    // After that frame, further output waits for the next interval.
+    server.app.render_dirty.take();
+    server
+        .app
+        .record_render_attempt(Instant::now() + Duration::from_secs(60), true);
+    server.app.render_dirty.request_pty(pane_id);
+    server.drain_api_requests_with_shutdown_check();
+    assert_eq!(responses.try_iter().count(), EXTERNAL_EVENT_DRAIN_LIMIT - 1);
+}
+
+#[test]
 fn external_api_batch_stops_immediately_when_shutdown_is_requested() {
     let mut server = test_headless_server();
     let responses = queue_requests(&mut server, EXTERNAL_EVENT_DRAIN_LIMIT + 1);

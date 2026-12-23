@@ -1,7 +1,7 @@
 //! Virtual rendering helpers for headless client frame streaming.
 
-use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
-use ratatui::layout::{Position, Rect, Size};
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
 
 use crate::app::state::AppState;
 use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
@@ -27,7 +27,16 @@ pub(crate) enum ClientRenderState {
         blit_encoder: BlitEncoder,
         seq: u64,
         repaint_pending: bool,
+        /// The terminal view the committed frame is known to show.
+        checked_view: Option<CheckedTerminalView>,
     },
+}
+
+/// A terminal view compared with, or sent to, one client at one size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckedTerminalView {
+    pub(crate) version: crate::pane::TerminalViewVersion,
+    pub(crate) size: (u16, u16),
 }
 
 impl ClientRenderState {
@@ -45,6 +54,7 @@ impl ClientRenderState {
                 blit_encoder: BlitEncoder::new(),
                 seq: 0,
                 repaint_pending: false,
+                checked_view: None,
             },
         }
     }
@@ -96,10 +106,12 @@ impl ClientRenderState {
             Self::TerminalAnsi {
                 blit_encoder,
                 repaint_pending,
+                checked_view,
                 ..
             } => {
                 *blit_encoder = BlitEncoder::new();
                 *repaint_pending = false;
+                *checked_view = None;
             }
         }
     }
@@ -108,8 +120,27 @@ impl ClientRenderState {
         match self {
             Self::Semantic { last_surface, .. } => *last_surface = None,
             Self::TerminalAnsi {
-                repaint_pending, ..
-            } => *repaint_pending = true,
+                repaint_pending,
+                checked_view,
+                ..
+            } => {
+                *repaint_pending = true;
+                *checked_view = None;
+            }
+        }
+    }
+
+    /// Whether the client already shows this terminal view, so that drawing it
+    /// again could not produce a new frame.
+    pub(crate) fn shows_terminal_view(&self, view: CheckedTerminalView) -> bool {
+        matches!(self, Self::TerminalAnsi { checked_view, .. } if *checked_view == Some(view))
+    }
+
+    /// Records the view after its frame was queued or found identical, and
+    /// forgets it (`None`) when the frame did not reach the client.
+    pub(crate) fn set_checked_terminal_view(&mut self, view: Option<CheckedTerminalView>) {
+        if let Self::TerminalAnsi { checked_view, .. } = self {
+            *checked_view = view;
         }
     }
 
@@ -120,6 +151,7 @@ impl ClientRenderState {
                 blit_encoder,
                 seq,
                 repaint_pending,
+                ..
             } => {
                 if !*repaint_pending && blit_encoder.is_current(&frame) {
                     crate::render_prof::event("prepare_frame.ansi.skip_current");
@@ -322,6 +354,7 @@ impl ClientRenderState {
                     blit_encoder,
                     seq,
                     repaint_pending,
+                    ..
                 },
                 PreparedRender::TerminalAnsi {
                     frame,
@@ -453,89 +486,6 @@ impl PreparedRender {
     }
 }
 
-struct CursorTrackingBackend {
-    inner: TestBackend,
-    rendered_cursor: Option<Position>,
-}
-
-impl CursorTrackingBackend {
-    fn new(width: u16, height: u16) -> Self {
-        Self {
-            inner: TestBackend::new(width, height),
-            rendered_cursor: None,
-        }
-    }
-
-    fn buffer(&self) -> &ratatui::buffer::Buffer {
-        self.inner.buffer()
-    }
-
-    fn rendered_cursor(&self) -> Option<CursorState> {
-        self.rendered_cursor.map(|pos| CursorState {
-            x: pos.x,
-            y: pos.y,
-            visible: true,
-            shape: 0,
-        })
-    }
-}
-
-impl Backend for CursorTrackingBackend {
-    type Error = std::convert::Infallible;
-
-    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
-    where
-        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
-    {
-        self.inner.draw(content)
-    }
-
-    fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
-        self.inner.append_lines(n)
-    }
-
-    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
-        self.inner.hide_cursor()?;
-        self.rendered_cursor = None;
-        Ok(())
-    }
-
-    fn show_cursor(&mut self) -> Result<(), Self::Error> {
-        self.inner.show_cursor()
-    }
-
-    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
-        self.inner.get_cursor_position()
-    }
-
-    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
-        let position = position.into();
-        self.inner.set_cursor_position(position)?;
-        self.rendered_cursor = Some(position);
-        Ok(())
-    }
-
-    fn clear(&mut self) -> Result<(), Self::Error> {
-        self.inner.clear()
-    }
-
-    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
-        self.inner.clear_region(clear_type)
-    }
-
-    fn size(&self) -> Result<Size, Self::Error> {
-        self.inner.size()
-    }
-
-    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
-        self.inner.window_size()
-    }
-
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        self.inner.flush()
-    }
-}
-
 pub(crate) type RenderedTabSurface = (
     ratatui::buffer::Buffer,
     Option<CursorState>,
@@ -558,7 +508,7 @@ pub(crate) fn render_tab_surface_virtual(
     let cursor = crate::ui::tab_surface_cursor(app_state, terminal_runtimes, surface);
     let hyperlinks = crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, surface);
 
-    let backend = CursorTrackingBackend::new(area.width, area.height);
+    let backend = TestBackend::new(area.width, area.height);
     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
     terminal
         .draw(|frame| {
@@ -574,38 +524,38 @@ pub(crate) fn render_tab_surface_virtual(
     )
 }
 
-/// Renders one server-owned terminal directly for `terminal attach` clients.
-pub(crate) fn render_terminal_virtual(
+/// One coherent frame of a terminal and the view version it was drawn from.
+pub(crate) struct RenderedTerminalView {
+    pub(crate) version: crate::pane::TerminalViewVersion,
+    pub(crate) buffer: ratatui::buffer::Buffer,
+    pub(crate) cursor: Option<CursorState>,
+    pub(crate) hyperlinks: Vec<((u16, u16), String, String)>,
+}
+
+/// Renders one server-owned terminal directly for `terminal attach` clients and
+/// popups. Returns `None` while the terminal has synchronized output active.
+pub(crate) fn render_terminal_view(
     runtime: &crate::terminal::TerminalRuntime,
     area: Rect,
-) -> (ratatui::buffer::Buffer, Option<CursorState>) {
-    let suppress_cursor = runtime.synchronized_output_active();
-    let backend = CursorTrackingBackend::new(area.width, area.height);
+) -> Option<RenderedTerminalView> {
+    let backend = TestBackend::new(area.width, area.height);
     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
-
+    let mut snapshot = None;
     terminal
-        .draw(|frame| {
-            runtime.render(frame, area, true);
-        })
+        .draw(|frame| snapshot = runtime.render_view(frame, area))
         .expect("render to TestBackend should never fail");
-
-    let buffer = terminal.backend().buffer().clone();
-    let cursor = (!suppress_cursor)
-        .then(|| runtime.cursor_state(area, true))
-        .flatten()
-        .map(|cursor| CursorState {
+    let snapshot = snapshot?;
+    Some(RenderedTerminalView {
+        version: snapshot.version,
+        buffer: terminal.backend().buffer().clone(),
+        cursor: snapshot.cursor.map(|cursor| CursorState {
             x: cursor.x,
             y: cursor.y,
-            visible: cursor.visible && !crate::ui::pane_is_scrolled_back(runtime),
+            visible: cursor.visible,
             shape: cursor.shape,
-        })
-        .or_else(|| {
-            (!suppress_cursor)
-                .then(|| terminal.backend().rendered_cursor())
-                .flatten()
-        });
-
-    (buffer, cursor)
+        }),
+        hyperlinks: snapshot.hyperlinks,
+    })
 }
 
 #[cfg(test)]

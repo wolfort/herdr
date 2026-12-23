@@ -735,6 +735,7 @@ impl HeadlessServer {
                 }
             }
             let mut surface_parts = None;
+            let mut checked_view = None;
             let frame = match mode {
                 ClientConnectionMode::ClientShell => {
                     let crate::server::client_shell::RenderedPaneSurface {
@@ -771,41 +772,50 @@ impl HeadlessServer {
                         broken_clients.push(client_id);
                         continue;
                     };
-                    let (synchronized, epoch) = runtime.synchronized_output_state();
-                    if synchronized {
+                    let checked = |version| CheckedTerminalView {
+                        version,
+                        size: (cols, rows),
+                    };
+                    // Most direct clients show a terminal that did not change since
+                    // their last frame. Reading its version is all they cost.
+                    let state = runtime.view_state();
+                    let unchanged = state.is_some_and(|state| {
+                        !state.synchronized
+                            && self.clients.get(&client_id).is_some_and(|client| {
+                                client
+                                    .render_state
+                                    .shows_terminal_view(checked(state.version))
+                            })
+                    });
+                    if unchanged {
+                        if let Some(client) = self.clients.get_mut(&client_id) {
+                            client.clear_deferred_render();
+                        }
+                        crate::render_prof::event("full_render.skip_unchanged_view");
+                        continue;
+                    }
+                    let render_started = crate::render_prof::timer();
+                    let view = state
+                        .is_none_or(|state| !state.synchronized)
+                        .then(|| crate::server::render_stream::render_terminal_view(runtime, area))
+                        .flatten();
+                    let Some(view) = view else {
+                        // The end of synchronized output requests the next render.
                         if let Some(client) = self.clients.get_mut(&client_id) {
                             client.render_state.request_recompute();
                         }
                         continue;
-                    }
-                    let render_started = crate::render_prof::timer();
-                    let (buffer, cursor) =
-                        crate::server::render_stream::render_terminal_virtual(runtime, area);
+                    };
                     crate::render_prof::duration_since(
                         "full_render.render_terminal_virtual",
                         render_started,
                     );
-                    let hyperlinks_started = crate::render_prof::timer();
-                    let hyperlinks = runtime.visible_hyperlinks(area);
-                    crate::render_prof::duration_since(
-                        "full_render.visible_hyperlinks",
-                        hyperlinks_started,
-                    );
-                    let (synchronized, after_epoch) = runtime.synchronized_output_state();
-                    if synchronized || after_epoch != epoch {
-                        if let Some(client) = self.clients.get_mut(&client_id) {
-                            client.render_state.request_recompute();
-                        }
-                        if !synchronized {
-                            self.app.render_dirty.request_generic();
-                        }
-                        continue;
-                    }
+                    checked_view = Some(checked(view.version));
                     let frame_started = crate::render_prof::timer();
                     let frame = FrameData::from_ratatui_buffer_with_hyperlinks(
-                        &buffer,
-                        cursor,
-                        &hyperlinks,
+                        &view.buffer,
+                        view.cursor,
+                        &view.hyperlinks,
                     );
                     crate::render_prof::duration_since("full_render.frame_build", frame_started);
                     frame
@@ -860,7 +870,10 @@ impl HeadlessServer {
                 } else {
                     client.render_state.prepare_frame(frame)
                 };
+            // Until the frame is queued the client is not known to show this view.
+            client.render_state.set_checked_terminal_view(None);
             let Some(mut prepared) = prepared else {
+                client.render_state.set_checked_terminal_view(checked_view);
                 client.clear_deferred_render();
                 crate::render_prof::event("full_render.skip_identical");
                 continue;
@@ -978,6 +991,7 @@ impl HeadlessServer {
                         client.shell_graphics_delivery = delivery;
                     }
                     client.render_state.commit_sent_frame(prepared);
+                    client.render_state.set_checked_terminal_view(checked_view);
                     if shell_graphics_pending || shell_assets_deferred {
                         client.defer_full_render();
                     } else {

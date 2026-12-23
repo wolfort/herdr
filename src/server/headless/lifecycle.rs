@@ -56,7 +56,7 @@ impl HeadlessServer {
 
         self.handoff_in_progress = true;
         self.disconnect_all_clients_for_handoff();
-        let _ = reject_pending_client_connections(&self.client_listener);
+        reject_pending_client_connections(&self.client_listener);
 
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {
@@ -260,6 +260,7 @@ impl HeadlessServer {
 
         self.api_server = Some(api_server);
         self.client_listener = listener;
+        self.watch_client_listener();
         self.client_socket_path = client_path;
         self.client_socket_identity = client_socket_identity;
         Ok(())

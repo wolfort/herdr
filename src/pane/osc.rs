@@ -832,6 +832,7 @@ pub(super) fn restore_host_terminal_theme_if_needed(
     core.child_default_foreground_changed = false;
     core.child_default_background_changed = false;
     write_host_terminal_theme(&mut core.terminal, core.host_terminal_theme);
+    core.mark_view_changed();
     info!(
         pane = pane_id.raw(),
         owner_pgid, "restored host terminal default colors after transient override"

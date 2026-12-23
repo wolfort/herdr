@@ -1,6 +1,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -185,12 +188,43 @@ pub(crate) enum TerminalCompressionStep {
     Compressed(crate::ghostty::TerminalCompressionResult),
 }
 
+/// Identifies one state of everything a direct terminal frame is drawn from:
+/// cells, colors, hyperlinks, viewport position, grid size, cursor and
+/// synchronized output. Equal versions draw equal frames of the same area.
+///
+/// Unlike the content revision used by agent detection, it also moves on
+/// viewport scrolls, theme changes and a cursor that settles without output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalViewVersion {
+    /// Distinguishes a replaced terminal that kept its terminal id.
+    instance: u64,
+    revision: u64,
+}
+
+static NEXT_VIEW_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalViewState {
+    pub version: TerminalViewVersion,
+    pub synchronized: bool,
+}
+
+/// Everything besides the cells of one frame, read under the same lock as them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalViewSnapshot {
+    pub version: TerminalViewVersion,
+    pub cursor: Option<TerminalCursorState>,
+    pub hyperlinks: VisibleHyperlinks,
+}
+
 pub(crate) struct GhosttyPaneTerminal {
     pub core: Mutex<GhosttyPaneCore>,
     #[cfg(test)]
     pub(super) scroll_metrics_reads: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, unix))]
     pub(super) detection_text_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) view_renders: std::sync::atomic::AtomicUsize,
     key_encoder: Mutex<crate::ghostty::KeyEncoder>,
     pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
 }
@@ -200,6 +234,9 @@ pub(crate) struct GhosttyPaneCore {
     pub dirty_collection_hook: Option<Box<dyn FnOnce() + Send>>,
     pub terminal: crate::ghostty::Terminal,
     synchronized_output_epoch: u64,
+    /// Every change to what a frame shows must move this version through
+    /// `mark_view_changed` before the core lock is released.
+    view_version: TerminalViewVersion,
     #[cfg(windows)]
     recent_fallback: windows_recent_fallback::Cache,
     pub render_state: crate::ghostty::RenderState,
@@ -217,7 +254,43 @@ pub(crate) struct GhosttyPaneCore {
     pub agent_osc_state: AgentOscStateTracker,
     decscusr_tracker: DecscusrTracker,
     cursor_settle_state: CursorPositionSettleState,
+    /// Whether cursor moves settle before they are reported (Windows ConPTY).
+    cursor_settle_enabled: bool,
     windows_powershell_prompt_cwd_reporting: bool,
+}
+
+impl GhosttyPaneCore {
+    pub(super) fn mark_view_changed(&mut self) {
+        self.view_version.revision = self.view_version.revision.wrapping_add(1);
+    }
+
+    /// Runs a viewport movement and marks the view changed only if it moved.
+    fn scroll_view(&mut self, scroll: impl FnOnce(&mut Self)) {
+        let before = self.terminal.scrollbar().ok();
+        scroll(self);
+        let after = self.terminal.scrollbar().ok();
+        if before.is_none() || before != after {
+            self.mark_view_changed();
+        }
+    }
+
+    fn synchronized_output(&self) -> bool {
+        self.terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .unwrap_or(false)
+    }
+
+    /// Reads the current view version. A held cursor position becomes visible
+    /// by time alone, so an elapsed hold moves the version here.
+    fn view_state(&mut self, now: Instant) -> TerminalViewState {
+        if self.cursor_settle_enabled && self.cursor_settle_state.take_elapsed_hold(now) {
+            self.mark_view_changed();
+        }
+        TerminalViewState {
+            version: self.view_version,
+            synchronized: self.synchronized_output(),
+        }
+    }
 }
 
 pub(crate) struct PaneTerminal {
@@ -489,6 +562,18 @@ impl PaneTerminal {
 
     pub(crate) fn synchronized_output_state(&self) -> (bool, u64) {
         self.ghostty.synchronized_output_state()
+    }
+
+    pub(crate) fn view_state(&self) -> Option<TerminalViewState> {
+        self.ghostty.view_state()
+    }
+
+    pub(crate) fn render_view(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+    ) -> Option<TerminalViewSnapshot> {
+        self.ghostty.render_view(frame, area)
     }
 
     pub fn visible_text(&self) -> String {
@@ -1181,11 +1266,17 @@ impl GhosttyPaneTerminal {
             scroll_metrics_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, unix))]
             detection_text_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            view_renders: std::sync::atomic::AtomicUsize::new(0),
             core: Mutex::new(GhosttyPaneCore {
                 #[cfg(test)]
                 dirty_collection_hook: None,
                 terminal,
                 synchronized_output_epoch: 0,
+                view_version: TerminalViewVersion {
+                    instance: NEXT_VIEW_INSTANCE.fetch_add(1, Ordering::Relaxed),
+                    revision: 0,
+                },
                 #[cfg(windows)]
                 recent_fallback: windows_recent_fallback::Cache::default(),
                 render_state,
@@ -1203,11 +1294,17 @@ impl GhosttyPaneTerminal {
                 agent_osc_state: AgentOscStateTracker::default(),
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),
+                cursor_settle_enabled: CURSOR_POSITION_SETTLE_ENABLED,
                 windows_powershell_prompt_cwd_reporting: false,
             }),
             key_encoder: Mutex::new(key_encoder),
             pending_pty_responses,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_enable_cursor_settle(&self) {
+        self.core.lock().unwrap().cursor_settle_enabled = true;
     }
 
     pub(super) fn set_windows_powershell_prompt_cwd_reporting(&self, enabled: bool) {
@@ -1245,6 +1342,7 @@ impl GhosttyPaneTerminal {
                 foreground_unowned,
                 background_unowned,
             );
+            core.mark_view_changed();
         }
     }
 
@@ -1446,8 +1544,9 @@ impl GhosttyPaneTerminal {
         if synchronized_output != synchronized_output_before {
             core.synchronized_output_epoch = core.synchronized_output_epoch.wrapping_add(1);
         }
+        core.mark_view_changed();
         // Intermediate synchronized-frame positions must not become settled cursors.
-        if CURSOR_POSITION_SETTLE_ENABLED && !synchronized_output {
+        if core.cursor_settle_enabled && !synchronized_output {
             let cursor_started = crate::render_prof::timer();
             let cursor_after_write = current_cursor_state(&mut core);
             crate::render_prof::duration_since("pty.cursor_state_update", cursor_started);
@@ -1466,7 +1565,7 @@ impl GhosttyPaneTerminal {
             synchronized_output,
             has_kitty_graphics_sequence,
             core.cursor_settle_state.render_delay(),
-            CURSOR_POSITION_SETTLE_ENABLED,
+            core.cursor_settle_enabled,
         );
         if request_render {
             crate::render_prof::event("pty.request_render");
@@ -1584,6 +1683,7 @@ impl GhosttyPaneTerminal {
         };
         core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
+        core.mark_view_changed();
         #[cfg(windows)]
         windows_recent_fallback::update(&mut core);
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
@@ -1649,6 +1749,7 @@ impl GhosttyPaneTerminal {
             core.kitty_keyboard.observe(b"\x1b[>4;2m");
             core.terminal.write(b"\x1b[>4;2m");
         }
+        core.mark_view_changed();
 
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
@@ -1673,6 +1774,7 @@ impl GhosttyPaneTerminal {
         };
         core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
+        core.mark_view_changed();
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
         }
@@ -1764,6 +1866,7 @@ impl GhosttyPaneTerminal {
                     remaining -= 1;
                 }
             }
+            core.mark_view_changed();
             terminal_responses
         } else {
             Vec::new()
@@ -1772,21 +1875,23 @@ impl GhosttyPaneTerminal {
 
     pub fn scroll_up(&self, lines: usize) {
         if let Ok(mut core) = self.core.lock() {
-            #[cfg(windows)]
-            windows_recent_fallback::refresh_if_needed(&mut core);
-            core.terminal.scroll_viewport_delta(-(lines as isize));
+            core.scroll_view(|core| {
+                #[cfg(windows)]
+                windows_recent_fallback::refresh_if_needed(core);
+                core.terminal.scroll_viewport_delta(-(lines as isize));
+            });
         }
     }
 
     pub fn scroll_down(&self, lines: usize) {
         if let Ok(mut core) = self.core.lock() {
-            core.terminal.scroll_viewport_delta(lines as isize);
+            core.scroll_view(|core| core.terminal.scroll_viewport_delta(lines as isize));
         }
     }
 
     pub fn scroll_reset(&self) {
         if let Ok(mut core) = self.core.lock() {
-            core.terminal.scroll_viewport_bottom();
+            core.scroll_view(|core| core.terminal.scroll_viewport_bottom());
         }
     }
 
@@ -1802,14 +1907,17 @@ impl GhosttyPaneTerminal {
                 windows_recent_fallback::update(&mut core);
             }
         }
+        core.mark_view_changed();
         Ok(())
     }
 
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
         if let Ok(mut core) = self.core.lock() {
-            #[cfg(windows)]
-            windows_recent_fallback::refresh_if_needed(&mut core);
-            ghostty_set_scroll_offset_from_bottom(&mut core.terminal, lines);
+            core.scroll_view(|core| {
+                #[cfg(windows)]
+                windows_recent_fallback::refresh_if_needed(core);
+                ghostty_set_scroll_offset_from_bottom(&mut core.terminal, lines);
+            });
         }
     }
 
@@ -2029,6 +2137,11 @@ impl GhosttyPaneTerminal {
                 )
             })
             .unwrap_or((true, 0))
+    }
+
+    /// `None` when the core lock is poisoned; such a view must not be cached.
+    pub(crate) fn view_state(&self) -> Option<TerminalViewState> {
+        Some(self.core.lock().ok()?.view_state(Instant::now()))
     }
 
     /// libghostty encodes every key for the pane's live keyboard modes. The only
@@ -2355,122 +2468,61 @@ impl GhosttyPaneTerminal {
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        #[cfg(test)]
+        self.view_renders.fetch_add(1, Ordering::Relaxed);
         let Ok(mut core) = self.core.lock() else {
             return;
         };
-        if core
+        if core.synchronized_output() {
+            return;
+        }
+        ghostty_render(&mut core, frame, area, show_cursor);
+    }
+
+    /// Draws the cells and reads the cursor, hyperlinks and view version under
+    /// one lock, so output arriving meanwhile cannot mix two states. Returns
+    /// `None` without drawing while synchronized output is active.
+    pub(crate) fn render_view(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+    ) -> Option<TerminalViewSnapshot> {
+        let mut core = self.core.lock().ok()?;
+        let state = core.view_state(Instant::now());
+        if state.synchronized {
+            return None;
+        }
+        #[cfg(test)]
+        self.view_renders.fetch_add(1, Ordering::Relaxed);
+        let mut complete = ghostty_render(&mut core, frame, area, true);
+        let scrolled_back = core
             .terminal
-            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
-            .unwrap_or(false)
-        {
-            return;
+            .scrollbar()
+            .is_ok_and(|scrollbar| scrollbar.total > scrollbar.offset + scrollbar.len);
+        let current = current_cursor_state(&mut core);
+        let cursor = effective_cursor_state(&mut core, current)
+            .filter(|cursor| cursor.x < area.width && cursor.y < area.height)
+            .map(|cursor| TerminalCursorState {
+                x: area.x + cursor.x,
+                y: area.y + cursor.y,
+                visible: cursor.visible && !scrolled_back,
+                shape: cursor.shape,
+            });
+        let hyperlinks_started = crate::render_prof::timer();
+        let hyperlinks = ghostty_visible_hyperlinks(&mut core, area).unwrap_or_else(|_| {
+            complete = false;
+            Vec::new()
+        });
+        if !complete {
+            // A partly read frame must not pass for the finished view.
+            core.mark_view_changed();
         }
-        let host_theme = core.host_terminal_theme;
-        let initial_default_foreground = core.initial_default_foreground;
-        let initial_default_background = core.initial_default_background;
-        let GhosttyPaneCore {
-            terminal,
-            render_state,
-            decscusr_tracker,
-            ..
-        } = &mut *core;
-        if render_state.update(terminal).is_err() {
-            return;
-        }
-        let colors = render_state.colors().ok();
-        let default_bg = colors
-            .and_then(|c| ghostty_default_bg(c.background, host_theme, initial_default_background));
-        let default_fg = colors
-            .and_then(|c| ghostty_default_fg(c.foreground, host_theme, initial_default_foreground));
-        let resolved_fg = colors.map(|c| ghostty_color(c.foreground));
-        let resolved_bg = colors.map(|c| ghostty_color(c.background));
-        let palette_overrides = colors
-            .zip(terminal.default_palette().ok())
-            .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
-        let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
-
-        let mut row_iterator = match crate::ghostty::RowIterator::new() {
-            Ok(iterator) => iterator,
-            Err(_) => return,
-        };
-        let mut row_cells = match crate::ghostty::RowCells::new() {
-            Ok(cells) => cells,
-            Err(_) => return,
-        };
-        {
-            let buf = frame.buffer_mut();
-            let mut rows = match render_state.populate_row_iterator(&mut row_iterator) {
-                Ok(rows) => rows,
-                Err(_) => return,
-            };
-            let mut grapheme_bytes = Vec::new();
-            let mut symbol_scratch = String::new();
-            let mut y = 0u16;
-            while y < area.height && rows.next() {
-                let mut cells = match rows.populate_cells(&mut row_cells) {
-                    Ok(cells) => cells,
-                    Err(_) => break,
-                };
-                let mut x = 0u16;
-                while x < area.width && cells.next() {
-                    let basic = cells.basic_data().unwrap_or_default();
-                    let style = ghostty_cell_style(
-                        &cells,
-                        &basic,
-                        default_fg,
-                        default_bg,
-                        resolved_fg,
-                        resolved_bg,
-                        palette_overrides.as_ref(),
-                    );
-                    let symbol = match ghostty_buffer_symbol_into(
-                        &cells,
-                        basic.wide,
-                        hide_kitty_placeholders,
-                        &mut grapheme_bytes,
-                        &mut symbol_scratch,
-                    ) {
-                        Ok(symbol) => symbol,
-                        Err(_) => {
-                            symbol_scratch.clear();
-                            symbol_scratch.push_str(ghostty_blank_symbol_for_width(basic.wide));
-                            symbol_scratch.as_str()
-                        }
-                    };
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    cell.reset();
-                    cell.set_symbol(symbol);
-                    cell.set_style(style);
-                    x += 1;
-                }
-                while x < area.width {
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    ghostty_reset_cell(cell, default_fg, default_bg);
-                    x += 1;
-                }
-                y += 1;
-            }
-            while y < area.height {
-                for x in 0..area.width {
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    ghostty_reset_cell(cell, default_fg, default_bg);
-                }
-                y += 1;
-            }
-        }
-
-        ghostty_clear_render_dirty(render_state, area.height);
-
-        let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
-        if show_cursor {
-            if let Some(cursor) =
-                effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
-            {
-                if cursor.x < area.width && cursor.y < area.height {
-                    frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
-                }
-            }
-        }
+        crate::render_prof::duration_since("full_render.visible_hyperlinks", hyperlinks_started);
+        Some(TerminalViewSnapshot {
+            version: state.version,
+            cursor,
+            hyperlinks,
+        })
     }
 
     pub fn collect_dirty_patch(
@@ -2497,6 +2549,126 @@ impl GhosttyPaneTerminal {
             })
             .unwrap_or(TerminalDirtyPatchOutcome::Fallback)
     }
+}
+
+/// Draws the cells and cursor. Returns whether libghostty let it read them all.
+fn ghostty_render(
+    core: &mut GhosttyPaneCore,
+    frame: &mut Frame,
+    area: Rect,
+    show_cursor: bool,
+) -> bool {
+    let mut complete = true;
+    let host_theme = core.host_terminal_theme;
+    let initial_default_foreground = core.initial_default_foreground;
+    let initial_default_background = core.initial_default_background;
+    let GhosttyPaneCore {
+        terminal,
+        render_state,
+        decscusr_tracker,
+        ..
+    } = &mut *core;
+    if render_state.update(terminal).is_err() {
+        return false;
+    }
+    let colors = render_state.colors().ok();
+    let default_bg = colors
+        .and_then(|c| ghostty_default_bg(c.background, host_theme, initial_default_background));
+    let default_fg = colors
+        .and_then(|c| ghostty_default_fg(c.foreground, host_theme, initial_default_foreground));
+    let resolved_fg = colors.map(|c| ghostty_color(c.foreground));
+    let resolved_bg = colors.map(|c| ghostty_color(c.background));
+    let palette_overrides = colors
+        .zip(terminal.default_palette().ok())
+        .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
+    let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
+
+    let mut row_iterator = match crate::ghostty::RowIterator::new() {
+        Ok(iterator) => iterator,
+        Err(_) => return false,
+    };
+    let mut row_cells = match crate::ghostty::RowCells::new() {
+        Ok(cells) => cells,
+        Err(_) => return false,
+    };
+    {
+        let buf = frame.buffer_mut();
+        let mut rows = match render_state.populate_row_iterator(&mut row_iterator) {
+            Ok(rows) => rows,
+            Err(_) => return false,
+        };
+        let mut grapheme_bytes = Vec::new();
+        let mut symbol_scratch = String::new();
+        let mut y = 0u16;
+        while y < area.height && rows.next() {
+            let mut cells = match rows.populate_cells(&mut row_cells) {
+                Ok(cells) => cells,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            };
+            let mut x = 0u16;
+            while x < area.width && cells.next() {
+                let basic = cells.basic_data().unwrap_or_default();
+                let style = ghostty_cell_style(
+                    &cells,
+                    &basic,
+                    default_fg,
+                    default_bg,
+                    resolved_fg,
+                    resolved_bg,
+                    palette_overrides.as_ref(),
+                );
+                let symbol = match ghostty_buffer_symbol_into(
+                    &cells,
+                    basic.wide,
+                    hide_kitty_placeholders,
+                    &mut grapheme_bytes,
+                    &mut symbol_scratch,
+                ) {
+                    Ok(symbol) => symbol,
+                    Err(_) => {
+                        symbol_scratch.clear();
+                        symbol_scratch.push_str(ghostty_blank_symbol_for_width(basic.wide));
+                        symbol_scratch.as_str()
+                    }
+                };
+                let cell = &mut buf[(area.x + x, area.y + y)];
+                cell.reset();
+                cell.set_symbol(symbol);
+                cell.set_style(style);
+                x += 1;
+            }
+            while x < area.width {
+                let cell = &mut buf[(area.x + x, area.y + y)];
+                ghostty_reset_cell(cell, default_fg, default_bg);
+                x += 1;
+            }
+            y += 1;
+        }
+        while y < area.height {
+            for x in 0..area.width {
+                let cell = &mut buf[(area.x + x, area.y + y)];
+                ghostty_reset_cell(cell, default_fg, default_bg);
+            }
+            y += 1;
+        }
+    }
+
+    ghostty_clear_render_dirty(render_state, area.height);
+
+    let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
+    if show_cursor {
+        if let Some(cursor) =
+            effective_cursor_state(core, current_cursor).filter(|cursor| cursor.visible)
+        {
+            if cursor.x < area.width && cursor.y < area.height {
+                frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
+            }
+        }
+    }
+    complete
 }
 
 /// Encode one key with an encoder configured for the same mode snapshot as
@@ -2541,7 +2713,7 @@ fn effective_cursor_state(
     core: &mut GhosttyPaneCore,
     current: Option<TerminalCursorState>,
 ) -> Option<TerminalCursorState> {
-    if !CURSOR_POSITION_SETTLE_ENABLED {
+    if !core.cursor_settle_enabled {
         return current;
     }
     core.cursor_settle_state
@@ -2594,7 +2766,7 @@ fn cursor_state_from_render_state(
     })
 }
 
-type VisibleHyperlinks = Vec<((u16, u16), String, String)>;
+pub(crate) type VisibleHyperlinks = Vec<((u16, u16), String, String)>;
 
 fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, area_height: u16) {
     if render_state.rows().is_ok_and(|rows| area_height >= rows) && render_state.clean().is_ok() {

@@ -1791,6 +1791,54 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
 }
 
 #[test]
+fn live_handoff_keeps_reporting_the_foreground_cwd() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let foreground = base.join("foreground");
+    let marker = base.join("foreground-ready");
+    fs::create_dir_all(&foreground).unwrap();
+
+    let spawned = spawn_server(&base.join("config"), &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let call = |method: &str, params: serde_json::Value| {
+        request(
+            &api_socket,
+            serde_json::json!({"id": "test:cwd", "method": method, "params": params}),
+        )
+    };
+    let created = call("workspace.create", serde_json::json!({"cwd": "/tmp"}));
+    let pane_id = created["result"]["root_pane"]["pane_id"].clone();
+    let foreground_cwd = || {
+        call("pane.get", serde_json::json!({"pane_id": pane_id}))["result"]["pane"]
+            ["foreground_cwd"]
+            .clone()
+    };
+    let command = format!(
+        "sh -c 'cd {} && touch {} && exec sleep 60'",
+        foreground.display(),
+        marker.display()
+    );
+    assert_ok(call(
+        "pane.send_input",
+        serde_json::json!({"pane_id": pane_id, "text": command, "keys": ["Enter"]}),
+    ));
+    support::wait_for_file(&marker, Duration::from_secs(10));
+    let expected = foreground.canonicalize().unwrap().display().to_string();
+    assert_eq!(foreground_cwd(), expected);
+
+    assert_ok(call("server.live_handoff", serde_json::json!({})));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    assert_eq!(foreground_cwd(), expected);
+
+    let _ = call("server.stop", serde_json::json!({}));
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_preserves_python_http_server() {
     let _lock = test_lock();
     let base = unique_test_dir();

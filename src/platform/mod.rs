@@ -170,7 +170,7 @@ impl ChildExitReason {
 
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    classify_child_exit, poll_fd_readable, read_fd, shared_ssh_control_path,
+    classify_child_exit, poll_fd_readable, read_fd, shared_ssh_control_path, wait_either_readable,
 };
 
 #[cfg(not(any(unix, windows)))]

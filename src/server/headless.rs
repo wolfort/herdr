@@ -27,7 +27,7 @@ use interprocess::local_socket::traits::Stream as _;
 #[cfg(unix)]
 use interprocess::local_socket::ListenerNonblockingMode;
 use ratatui::layout::Rect;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 #[cfg(windows)]
 use tracing::error;
 use tracing::{debug, info, warn};
@@ -48,7 +48,7 @@ use crate::protocol::{
 };
 #[cfg(unix)]
 use crate::server::client_accept::{
-    accept_pending_client_connections, reject_pending_client_connections,
+    accept_pending_client_connections, reject_pending_client_connections, ClientAcceptWake,
 };
 use crate::server::client_shell::{
     render_pane_surface as render_client_shell_pane_surface,
@@ -68,6 +68,7 @@ use crate::server::pane_input::{
     apply_client_terminal_input_events, apply_terminal_attach_input, apply_terminal_attach_scroll,
     terminal_attach_mouse_position,
 };
+use crate::server::render_stream::CheckedTerminalView;
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 use crate::server::socket_paths::{
     client_socket_path, prepare_socket_path, restrict_socket_permissions,
@@ -137,6 +138,7 @@ enum LoopEvent {
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
     RenderRequested,
+    ClientWaiting,
 }
 
 /// Presentation work caused by a server event.
@@ -157,13 +159,11 @@ enum RenderImpact {
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often the idle headless loop wakes to poll the local listener for new
-/// client connections.
+/// Fallback interval for checking the local listener for new client connections.
 ///
-/// The listener is non-blocking and not integrated into `tokio::select!`, so
-/// a low-frequency wake is required to notice new thin-client attaches while
-/// otherwise idle. Keep this much slower than the old resize-poll cadence to
-/// avoid reintroducing the idle CPU spin.
+/// A waiting connection wakes the loop at once through `ClientAcceptWake`. This
+/// slow check covers a listener whose accept failed, for example without free
+/// descriptors, and a wake thread that could not start.
 const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 // Split shell redraws need several early updates; sustained output still coalesces.
@@ -198,6 +198,12 @@ pub struct HeadlessServer {
     api_server: Option<api::ServerHandle>,
     #[cfg(unix)]
     client_listener: LocalListener,
+    /// Announces connections on `client_listener` while the loop runs.
+    #[cfg(unix)]
+    client_accept_wake: Option<ClientAcceptWake>,
+    /// Notified by `client_accept_wake`; Windows accepts on its own thread.
+    client_waiting: Arc<Notify>,
+    client_accept_interval: Duration,
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
     clients: HashMap<u64, ClientConnection>,
@@ -428,6 +434,10 @@ impl HeadlessServer {
             api_server,
             #[cfg(unix)]
             client_listener: listener,
+            #[cfg(unix)]
+            client_accept_wake: None,
+            client_waiting: Arc::new(Notify::new()),
+            client_accept_interval: CLIENT_ACCEPT_POLL_INTERVAL,
             client_socket_path: client_path,
             client_socket_identity,
             clients: HashMap::new(),
@@ -500,6 +510,9 @@ impl HeadlessServer {
             },
         );
 
+        #[cfg(unix)]
+        self.watch_client_listener();
+
         let mut needs_render = true;
         let mut needs_full_render = true;
         let mut needs_graphics_render = false;
@@ -567,7 +580,7 @@ impl HeadlessServer {
             self.app.sync_session_save_schedule();
 
             // 4. Accept new client connections.
-            self.accept_client_connections()?;
+            self.accept_client_connections();
 
             // 5. Drain server events from client threads.
             if self.drain_server_events() {
@@ -687,8 +700,8 @@ impl HeadlessServer {
                     needs_render,
                     self.git_refresh_scheduled(),
                 )
-                .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
-                .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL));
+                .map(|deadline| deadline.min(now + self.client_accept_interval))
+                .or(Some(now + self.client_accept_interval));
             let next_deadline = self
                 .pending_alt_screen_reads
                 .iter()
@@ -712,6 +725,7 @@ impl HeadlessServer {
                     },
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
+                    _ = self.client_waiting.notified() => LoopEvent::ClientWaiting,
                 }
             };
 
@@ -738,7 +752,8 @@ impl HeadlessServer {
             }
 
             match event {
-                LoopEvent::Timer => {}
+                // The next turn accepts waiting connections.
+                LoopEvent::Timer | LoopEvent::ClientWaiting => {}
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
                         needs_render = true;
@@ -1206,24 +1221,37 @@ impl HeadlessServer {
 
     /// Accepts pending client connections from the non-blocking listener.
     #[cfg(unix)]
-    fn accept_client_connections(&mut self) -> io::Result<()> {
-        if self.handoff_in_progress {
-            return reject_pending_client_connections(&self.client_listener);
+    fn accept_client_connections(&mut self) {
+        let listener_works = if self.handoff_in_progress {
+            reject_pending_client_connections(&self.client_listener)
+        } else {
+            accept_pending_client_connections(
+                &self.client_listener,
+                &mut self.next_client_id,
+                &self.should_quit,
+                &self.server_event_tx,
+            )
+        };
+        if let Some(wake) = self.client_accept_wake.as_mut().filter(|_| listener_works) {
+            wake.rearm();
         }
-        accept_pending_client_connections(
-            &self.client_listener,
-            &mut self.next_client_id,
-            &self.should_quit,
-            &self.server_event_tx,
-        )
+    }
+
+    /// Starts waking the loop for connections on the current client listener.
+    #[cfg(unix)]
+    fn watch_client_listener(&mut self) {
+        self.client_accept_wake =
+            ClientAcceptWake::spawn(&self.client_listener, self.client_waiting.clone())
+                .inspect_err(|err| {
+                    warn!(err = %err, "client connections are only noticed on an interval");
+                })
+                .ok();
     }
 
     /// Windows named-pipe clients can block in connect unless the server has a
     /// pending blocking accept. The dedicated accept thread handles that path.
     #[cfg(windows)]
-    fn accept_client_connections(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    fn accept_client_connections(&mut self) {}
 
     /// Drains server events from the dedicated channel.
     fn drain_server_events(&mut self) -> bool {
@@ -1259,17 +1287,16 @@ impl HeadlessServer {
         self.app
             .state
             .terminals
-            .keys()
-            .find(|id| id.to_string() == terminal_id)
-            .cloned()
+            .get_key_value(terminal_id)
+            .map(|(id, _)| id.clone())
     }
 
     fn runtime_for_terminal_id_string(
         &self,
         terminal_id: &str,
     ) -> Option<&crate::terminal::TerminalRuntime> {
-        let terminal_id = self.terminal_id_by_string(terminal_id)?;
-        self.app.terminal_runtimes.get(&terminal_id)
+        let (terminal_id, _) = self.app.state.terminals.get_key_value(terminal_id)?;
+        self.app.terminal_runtimes.get(terminal_id)
     }
 
     fn resolve_terminal_target_id_string(&self, target: &str) -> Option<String> {
@@ -1498,6 +1525,60 @@ impl HeadlessServer {
         };
 
         self.attach_terminal_client(client_id, terminal_id, takeover)
+    }
+
+    /// Forwards raw input to the attached terminal. The program's own output
+    /// requests the render that shows its answer, so input asks for one only
+    /// when it moved the viewport or resized the terminal itself.
+    fn handle_terminal_attach_input(&mut self, client_id: u64, data: Vec<u8>) -> bool {
+        let Some(ClientConnection {
+            mode: ClientConnectionMode::TerminalAttach { terminal_id },
+            ..
+        }) = self.clients.get(&client_id)
+        else {
+            return false;
+        };
+        let terminal_id = terminal_id.clone();
+        let interaction = terminal_attach_input_claims_size(&data);
+        let view_before = self.terminal_view_state(&terminal_id);
+        if interaction {
+            self.activate_terminal_attach_client(client_id);
+        }
+        let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
+            return true;
+        };
+        if let Err(err) = apply_terminal_attach_input(runtime, data) {
+            warn!(client_id, terminal_id = %terminal_id, err = %err);
+        }
+        let view_changed =
+            view_before.is_none() || self.terminal_view_state(&terminal_id) != view_before;
+        if interaction {
+            if let Some(pane_id) = self.pane_for_terminal(&terminal_id) {
+                self.note_interactive_input(pane_id, Instant::now());
+            }
+        }
+        view_changed
+    }
+
+    fn terminal_view_state(&self, terminal_id: &str) -> Option<crate::pane::TerminalViewState> {
+        self.runtime_for_terminal_id_string(terminal_id)?
+            .view_state()
+    }
+
+    fn pane_for_terminal(&self, terminal_id: &str) -> Option<crate::layout::PaneId> {
+        if let Some(popup) = &self.app.state.popup_pane {
+            if popup.terminal_id.as_str() == terminal_id {
+                return Some(popup.pane_id);
+            }
+        }
+        self.app
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .flat_map(|tab| &tab.panes)
+            .find(|(_, pane)| pane.attached_terminal_id.as_str() == terminal_id)
+            .map(|(&pane_id, _)| pane_id)
     }
 
     fn handle_terminal_attach_scroll(
@@ -2278,22 +2359,7 @@ impl HeadlessServer {
                 ) {
                     return false;
                 }
-                if terminal_attach_input_claims_size(&data) {
-                    self.activate_terminal_attach_client(client_id);
-                }
-                let Some(ClientConnection {
-                    mode: ClientConnectionMode::TerminalAttach { terminal_id },
-                    ..
-                }) = self.clients.get(&client_id)
-                else {
-                    return false;
-                };
-                if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
-                    if let Err(err) = apply_terminal_attach_input(runtime, data) {
-                        warn!(client_id, terminal_id = %terminal_id, err = %err);
-                    }
-                }
-                true
+                self.handle_terminal_attach_input(client_id, data)
             }
             ServerEvent::ClientPasteRejected {
                 client_id,
@@ -3063,10 +3129,16 @@ impl HeadlessServer {
     /// Drains API requests with shutdown awareness.
     ///
     /// During shutdown, remaining requests get a `server_unavailable` error.
+    ///
+    /// Every turn answers at least one request, but a batch ends early when a
+    /// client event or a due visible frame waits, so a key and its echo never
+    /// wait behind the whole batch.
     fn drain_api_requests_with_shutdown_check(&mut self) -> bool {
         let mut changed = false;
-        for _ in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
-            if self.should_quit.load(Ordering::Acquire) {
+        for handled in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
+            if self.should_quit.load(Ordering::Acquire)
+                || (handled > 0 && self.interactive_work_waits(Instant::now()))
+            {
                 break;
             }
             let Ok(msg) = self.app.api_rx.try_recv() else {
@@ -3075,6 +3147,12 @@ impl HeadlessServer {
             changed |= self.handle_api_request_with_shutdown_check(msg);
         }
         changed
+    }
+
+    fn interactive_work_waits(&self, now: Instant) -> bool {
+        !self.server_event_rx.is_empty()
+            || self.can_render_interactive(now)
+            || (self.app.can_present_now(now) && self.app.render_dirty.has_immediate_work())
     }
 
     fn reject_queued_api_requests_for_shutdown(&mut self) {

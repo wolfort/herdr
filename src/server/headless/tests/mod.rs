@@ -12,6 +12,8 @@ mod surface_delta_tests;
 mod surface_interest_tests;
 #[path = "surface_scroll.rs"]
 mod surface_scroll_tests;
+#[path = "terminal_view.rs"]
+mod terminal_view_tests;
 
 fn client_shell_projection(
     receiver: &std::sync::mpsc::Receiver<Vec<u8>>,
@@ -105,6 +107,10 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         api_server: None,
         #[cfg(unix)]
         client_listener: listener,
+        #[cfg(unix)]
+        client_accept_wake: None,
+        client_waiting: Arc::new(Notify::new()),
+        client_accept_interval: CLIENT_ACCEPT_POLL_INTERVAL,
         client_socket_path: socket_path,
         client_socket_identity,
         clients: HashMap::new(),
@@ -4712,11 +4718,11 @@ fn two_terminal_controllers_both_receive_frames_and_both_write() {
             assert!(String::from_utf8_lossy(&frame.bytes).contains("SHARED"));
         }
 
-        assert!(server.handle_server_event(ServerEvent::ClientInput {
+        assert!(!server.handle_server_event(ServerEvent::ClientInput {
             client_id: 7,
             data: b"a".to_vec(),
         }));
-        assert!(server.handle_server_event(ServerEvent::ClientInput {
+        assert!(!server.handle_server_event(ServerEvent::ClientInput {
             client_id: 8,
             data: b"b".to_vec(),
         }));
@@ -4789,7 +4795,7 @@ fn terminal_controller_disconnect_keeps_terminal_for_remaining_controller() {
             .direct_attach_resize_locks
             .contains(&terminal_id));
 
-        assert!(server.handle_server_event(ServerEvent::ClientInput {
+        assert!(!server.handle_server_event(ServerEvent::ClientInput {
             client_id: 7,
             data: b"a".to_vec(),
         }));
@@ -4844,7 +4850,7 @@ fn terminal_input_from_other_sized_controller_takes_terminal_size() {
         assert_eq!(runtime_rows_cols(server, &terminal_id), (30, 100));
 
         for focus_report in [b"\x1b[I", b"\x1b[O"] {
-            assert!(server.handle_server_event(ServerEvent::ClientInput {
+            assert!(!server.handle_server_event(ServerEvent::ClientInput {
                 client_id: 8,
                 data: focus_report.to_vec(),
             }));
