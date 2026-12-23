@@ -89,7 +89,11 @@ pub(super) fn setup_terminal_with_capabilities(
         if should_enable_host_color_scheme_reports(true) {
             write_host_color_scheme_report_mode(&mut io::stdout(), false)?;
         }
-        let (probe, buffered_input) = query_host_capabilities(false);
+        let (probe, buffered_input) = if std::env::var_os(DISABLE_HOST_PROBE_ENV_VAR).is_some() {
+            (HostTerminalProbe::default(), Vec::new())
+        } else {
+            query_host_capabilities(false)
+        };
         set_mouse_capture(mouse_capture, false)?;
         execute!(io::stdout(), EnableBracketedPaste)?;
         (probe, buffered_input)
@@ -148,6 +152,11 @@ pub(super) struct TerminalGuard {
     #[cfg(windows)]
     restore_windows_input_mode: Arc<WindowsInputModeRestore>,
 }
+
+/// Set by a program that hosts `terminal attach` and does not answer terminal
+/// queries. Without it such a host waits out the whole query timeout before the
+/// first frame. The result is the same as for a host that stays silent.
+const DISABLE_HOST_PROBE_ENV_VAR: &str = "HERDR_DISABLE_HOST_PROBE";
 
 #[cfg(not(windows))]
 const HOST_CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
