@@ -3772,6 +3772,135 @@ mod tests {
         );
     }
 
+    fn report_opencode_plugin(state: &mut AppState, pane_id: PaneId, seq: u64) {
+        let session_ref = crate::agent_resume::AgentSessionRef::id("ses_1");
+        state.handle_app_event(AppEvent::AgentSessionReported {
+            pane_id,
+            source: "herdr:opencode".into(),
+            agent_label: "opencode".into(),
+            seq: None,
+            session_ref: session_ref.clone(),
+            session_start_source: Some("select".into()),
+        });
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "herdr:opencode".into(),
+            agent_label: "opencode".into(),
+            state: AgentState::Working,
+            message: None,
+            seq: Some(seq),
+            session_ref,
+        });
+    }
+
+    fn report_opencode_launcher(state: &mut AppState, pane_id: PaneId, label: &str) {
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "launcher".into(),
+            agent_label: label.into(),
+            state: AgentState::Idle,
+            message: None,
+            seq: None,
+            session_ref: None,
+        });
+        state.handle_app_event(AppEvent::AgentResumeReported {
+            pane_id,
+            source: "launcher".into(),
+            agent_label: label.into(),
+            seq: None,
+            argv: vec!["guarded-opencode".into(), "ses_1".into()],
+        });
+    }
+
+    fn detect_opencode(state: &mut AppState, pane_id: PaneId, process_exited: bool) {
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::OpenCode),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited,
+            observed_at: std::time::Instant::now(),
+        });
+    }
+
+    #[test]
+    fn opencode_plugin_keeps_the_resume_command_its_launcher_reported() {
+        for (label, plugin_first) in [
+            ("opencode", false),
+            ("guarded-opencode", false),
+            ("opencode", true),
+        ] {
+            let mut state = app_with_workspaces(&["one"]);
+            let (pane_id, terminal_id) = first_pane_terminal(&state);
+            if plugin_first {
+                detect_opencode(&mut state, pane_id, false);
+                report_opencode_plugin(&mut state, pane_id, 1);
+                report_opencode_launcher(&mut state, pane_id, label);
+            } else {
+                report_opencode_launcher(&mut state, pane_id, label);
+                detect_opencode(&mut state, pane_id, false);
+                report_opencode_plugin(&mut state, pane_id, 1);
+            }
+            report_opencode_plugin(&mut state, pane_id, 2);
+
+            let terminal = &state.terminals[&terminal_id];
+            let authority = terminal.hook_authority.as_ref().unwrap();
+            assert_eq!(authority.source, "herdr:opencode", "{label} {plugin_first}");
+            let resume = terminal.reported_resume();
+            assert_eq!(
+                resume.map(|resume| resume.argv.join(" ")).as_deref(),
+                Some("guarded-opencode ses_1"),
+                "{label} {plugin_first}"
+            );
+
+            // Quitting OpenCode ends the guarded session; a later plain
+            // `opencode` in this pane resumes on its own.
+            detect_opencode(&mut state, pane_id, true);
+            assert!(state.terminals[&terminal_id].reported_resume().is_none());
+            detect_opencode(&mut state, pane_id, false);
+            report_opencode_plugin(&mut state, pane_id, 3);
+            let terminal = &state.terminals[&terminal_id];
+            assert!(terminal.reported_resume().is_none());
+            assert!(
+                terminal.persisted_agent_session.is_some() || terminal.hook_authority.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn restored_launcher_keeps_and_can_update_its_resume_command() {
+        for label in ["opencode", "guarded-opencode"] {
+            let mut state = app_with_workspaces(&["one"]);
+            let (pane_id, terminal_id) = first_pane_terminal(&state);
+            let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:opencode".into(),
+                agent: "opencode".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("ses_1").unwrap(),
+            });
+            terminal.restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+                source: "launcher".into(),
+                agent: label.into(),
+                argv: vec!["guarded-opencode".into(), "--old".into()],
+            });
+
+            // The launcher reports before OpenCode appears, then fails.
+            report_opencode_launcher(&mut state, pane_id, label);
+            state.handle_app_event(AppEvent::ReportedAgentShellReturned {
+                pane_id,
+                observed_at: std::time::Instant::now(),
+            });
+
+            let resume = state.terminals[&terminal_id].reported_resume();
+            assert_eq!(
+                resume.map(|resume| resume.argv.join(" ")).as_deref(),
+                Some("guarded-opencode ses_1"),
+                "{label}"
+            );
+        }
+    }
+
     #[test]
     fn shell_return_drops_self_reported_agent_and_its_resume() {
         let mut state = app_with_workspaces(&["one"]);

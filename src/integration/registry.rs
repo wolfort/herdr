@@ -417,28 +417,27 @@ fn opencode_tui_integration_is_valid(plugin_path: &Path, expected_version: u32) 
     let Some(config_dir) = plugin_path.parent().and_then(Path::parent) else {
         return false;
     };
-    let tui_plugin_path = config_dir.join(super::OPENCODE_TUI_PLUGIN_INSTALL_NAME);
-    let tui_plugin_current = fs::read_to_string(tui_plugin_path)
-        .ok()
-        .and_then(|content| parse_integration_version(&content))
-        .is_some_and(|version| version >= expected_version);
-    tui_plugin_current
+    let is_current = |path: PathBuf| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|content| parse_integration_version(&content))
+            .is_some_and(|version| version >= expected_version)
+    };
+    let v2_entrypoint = |parent: &Path| {
+        parent
+            .join(super::OPENCODE_V2_TUI_PLUGIN_DIR)
+            .join("tui.js")
+    };
+    is_current(config_dir.join(super::OPENCODE_TUI_PLUGIN_INSTALL_NAME))
         && super::opencode_config::tui_plugin_is_configured(
             config_dir,
             super::OPENCODE_TUI_PLUGIN_SPEC,
         )
-        && (!config_dir.join("cli.json").exists()
+        && (is_current(v2_entrypoint(&config_dir.join("plugins")))
             || (super::opencode_config::cli_plugin_is_configured(
                 config_dir,
                 super::OPENCODE_V2_TUI_PLUGIN_SPEC,
-            ) && fs::read_to_string(
-                config_dir
-                    .join(super::OPENCODE_V2_TUI_PLUGIN_DIR)
-                    .join("tui.js"),
-            )
-            .ok()
-            .and_then(|content| parse_integration_version(&content))
-            .is_some_and(|version| version >= expected_version)))
+            ) && is_current(v2_entrypoint(config_dir))))
 }
 
 fn integration_state_for_path(

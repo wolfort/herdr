@@ -451,7 +451,7 @@ fn unavailable_restored_terminal(
     if let Some(pane) = pane {
         terminal.manual_label = pane.label.clone();
         terminal.launch_argv = pane.launch_argv.clone();
-        if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
+        if let Some(session) = restored_terminal_agent_session(saved_native_session(pane), false) {
             terminal.set_persisted_agent_session(session);
         }
         if let Some(resume) = saved_reported_resume(pane) {
@@ -538,7 +538,7 @@ fn restore_tab(
             .and_then(|pane| pane.managed_agent_kind.as_deref())
             .and_then(crate::detect::parse_canonical_agent_label);
         let saved_launch_argv = saved_pane.and_then(|p| p.launch_argv.clone());
-        let saved_agent_session = saved_pane.and_then(|p| p.agent_session.as_ref());
+        let saved_agent_session = saved_pane.and_then(saved_native_session);
         let saved_agent_resume = saved_pane.and_then(saved_reported_resume);
         let saved_history =
             old_id.and_then(|old_id| history.and_then(|history| history.panes.get(old_id)));
@@ -860,6 +860,14 @@ fn pane_restore_startup<'a>(
         duplicate_agent_session,
         reserved_agent_session,
     }
+}
+
+/// A pane saved with its own resume command never falls back to the native one,
+/// also when the saved command is no longer usable.
+fn saved_native_session(pane: &super::snapshot::PaneSnapshot) -> Option<&PaneAgentSessionSnapshot> {
+    pane.agent_session
+        .as_ref()
+        .filter(|_| pane.agent_resume.is_none() || saved_reported_resume(pane).is_some())
 }
 
 fn saved_reported_resume(pane: &super::snapshot::PaneSnapshot) -> Option<&PaneAgentResumeSnapshot> {
@@ -1358,6 +1366,34 @@ mod tests {
         );
         assert!(startup.restore_plan.is_none());
         assert_eq!(startup.initial_history_ansi, Some("RESTORED_HISTORY\r\n"));
+    }
+
+    #[test]
+    fn unusable_reported_resume_does_not_fall_back_to_the_native_session() {
+        let mut pane = super::super::snapshot::PaneSnapshot {
+            cwd: std::path::PathBuf::from("/project"),
+            label: None,
+            agent_name: None,
+            managed_agent_kind: None,
+            agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
+                source: "herdr:opencode".into(),
+                agent: "opencode".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: "ses_1".into(),
+            }),
+            agent_resume: Some(super::super::snapshot::PaneAgentResumeSnapshot {
+                source: "launcher".into(),
+                agent: "opencode".into(),
+                argv: vec!["guarded-opencode".into(), "ses_1".into()],
+            }),
+            launch_argv: None,
+        };
+        assert!(saved_native_session(&pane).is_some());
+        pane.agent_resume.as_mut().unwrap().argv = vec!["/not/a/plain/command".into()];
+        assert!(saved_reported_resume(&pane).is_none());
+        assert!(saved_native_session(&pane).is_none());
+        pane.agent_resume = None;
+        assert!(saved_native_session(&pane).is_some());
     }
 
     #[test]

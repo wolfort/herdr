@@ -2588,6 +2588,67 @@ fn opencode_install_defers_v2_registration_while_migration_pending() {
 }
 
 #[test]
+fn opencode_v2_is_registered_without_touching_settings_that_await_migration() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let home = base.join("home");
+    let dir = home.join(".config/opencode");
+    fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("HOME", &home);
+    let original = "{\n  // Mine\n  \"theme\": \"system\",\n  \"plugin\": [\"other\"]\n}\n";
+    fs::write(dir.join("tui.json"), original).unwrap();
+
+    let installed = install_opencode().unwrap();
+    let status = || {
+        integration_status_at(
+            crate::api::schema::IntegrationTarget::Opencode,
+            installed.plugin_path.clone(),
+            OPENCODE_INTEGRATION_VERSION,
+        )
+        .state
+    };
+    // OpenCode 2 loads every directory below `plugins` that has a `tui` entrypoint.
+    let discovered = dir.join("plugins/herdr-opencode/tui.js");
+    assert_eq!(
+        fs::read_to_string(&discovered).unwrap(),
+        OPENCODE_TUI_PLUGIN_ASSET
+    );
+    assert!(!dir.join("cli.json").exists());
+    assert_eq!(fs::read_to_string(dir.join("tui.json")).unwrap(), original);
+    assert_eq!(status(), IntegrationStatusKind::Current);
+
+    // The migration writes cli.json without Herdr's entry; discovery still applies.
+    let migrated = "{\n  // Migrated\n  \"plugins\": [\"other\"]\n}\n";
+    fs::write(dir.join("cli.json"), migrated).unwrap();
+    assert_eq!(status(), IntegrationStatusKind::Current);
+    fs::remove_dir_all(dir.join("plugins/herdr-opencode")).unwrap();
+    assert_eq!(status(), IntegrationStatusKind::Outdated);
+    fs::remove_file(dir.join("cli.json")).unwrap();
+    assert_eq!(status(), IntegrationStatusKind::Outdated);
+
+    // Once cli.json exists, reinstalling moves the registration there.
+    install_opencode().unwrap();
+    assert!(discovered.is_file());
+    fs::write(dir.join("cli.json"), migrated).unwrap();
+    install_opencode().unwrap();
+    assert!(!discovered.exists());
+    let cli = fs::read_to_string(dir.join("cli.json")).unwrap();
+    assert!(cli.contains("// Migrated") && cli.contains("\"other\""));
+    assert!(cli.contains(OPENCODE_V2_TUI_PLUGIN_SPEC));
+    assert_eq!(status(), IntegrationStatusKind::Current);
+
+    fs::remove_file(dir.join("cli.json")).unwrap();
+    install_opencode().unwrap();
+    assert!(discovered.is_file());
+    uninstall_opencode().unwrap();
+    assert!(!dir.join("plugins/herdr-opencode").exists());
+    assert_eq!(fs::read_to_string(dir.join("tui.json")).unwrap(), original);
+
+    std::env::remove_var("HOME");
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
 fn opencode_v2_install_status_and_uninstall_preserve_cli_preferences() {
     let _lock = integration_env_lock();
     let base = unique_base();

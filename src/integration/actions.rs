@@ -213,7 +213,7 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
             ];
             if installed.cli_config_path.is_none() {
                 messages.push(
-                    "to enable OpenCode V2, start opencode2 once, then reinstall this integration"
+                    "installed the OpenCode V2 plugin without cli.json, so OpenCode can still migrate its V1 settings"
                         .to_string(),
                 );
             }

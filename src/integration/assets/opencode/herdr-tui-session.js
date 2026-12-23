@@ -1,7 +1,7 @@
 // installed by herdr
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // HERDR_INTEGRATION_ID=opencode-tui
-// HERDR_INTEGRATION_VERSION=13
+// HERDR_INTEGRATION_VERSION=14
 
 import net from "node:net";
 
@@ -9,6 +9,10 @@ const SOURCE = "herdr:opencode";
 const AGENT = "opencode";
 const ROUTE_POLL_INTERVAL_MS = 100;
 const SELECTION_RETRY_DELAYS_MS = [100, 400, 1_000];
+// OpenCode wakes the parent session shortly after its background work ends.
+const BACKGROUND_SETTLE_MS = 1_000;
+const SERVER_CHECK_INTERVAL_MS = 2_000;
+const UNREACHABLE_AFTER_MS = 5_000;
 
 function requestOnce(sessionID, state, seq, isCurrent = () => true) {
   const paneId = process.env.HERDR_PANE_ID;
@@ -414,7 +418,13 @@ function setup(api) {
   let retryIndex = 0;
   let nextSelectionAt = 0;
   let state = "idle";
+  let reported;
+  let backgroundSeenAt = 0;
   let retryTimer;
+  let checkingServer = false;
+  let nextServerCheckAt = 0;
+  let unreachableSince;
+  let unreachable = false;
   const sessions = new Map();
   let blockers = new Map();
   // Event callbacks may precede cache updates. Retain each delta until the
@@ -462,8 +472,70 @@ function setup(api) {
     retryTimer.unref?.();
   }
 
+  // Subagents, background shells and other jobs outlive the turn that started
+  // them. A persistent shell (a dev server) is meant to outlive the task too.
+  function hasBackgroundWork() {
+    return api.data.session.family(selected).some((id) =>
+      id !== selected && root(id) === selected && api.data.session.status(id) === "running") ||
+      (api.data.job?.list(selected) ?? []).some((job) => job.persistent !== true);
+  }
+
+  function currentState() {
+    if (blockers.size || state === "blocked") return "blocked";
+    if (unreachable) return "idle";
+    if (hasBackgroundWork()) backgroundSeenAt = Date.now();
+    return state === "working" || Date.now() - backgroundSeenAt < BACKGROUND_SETTLE_MS ? "working" : "idle";
+  }
+
   function publish() {
-    enqueue(blockers.size ? "blocked" : state);
+    if (!selected) return;
+    reported = currentState();
+    enqueue(reported);
+  }
+
+  // Events lost with the connection never arrive, but OpenCode refreshes its
+  // cache on reconnection, so the cache settles a turn that ended meanwhile.
+  function reconcileExecution() {
+    if (!selected) return;
+    const running = api.data.session.status(selected) === "running";
+    if (running) state = "working";
+    else if (state === "working") state = "idle";
+    if (currentState() !== reported) publish();
+  }
+
+  // The cache alone could show work forever: while the server is gone nothing
+  // updates it, and jobs that a restarted server drops end without an event.
+  // Syncing a cached session sends no request until the connection drops.
+  function checkServer() {
+    const now = Date.now();
+    if (!selected || checkingServer || now < nextServerCheckAt) return;
+    if (reported !== "working" && !unreachable) return;
+    checkingServer = true;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("server check timed out")), UNREACHABLE_AFTER_MS);
+      timer.unref?.();
+    });
+    const sessionID = selected;
+    const sync = Promise.resolve().then(async () => {
+      const job = api.data.job;
+      if (job?.sync) {
+        job.invalidate(sessionID);
+        await job.sync(sessionID).catch(() => {});
+      }
+      await api.data.session.sync(sessionID);
+    });
+    Promise.race([sync, timeout]).then(() => {
+      unreachableSince = undefined;
+      unreachable = false;
+    }, () => {
+      unreachableSince ??= now;
+      unreachable = Date.now() - unreachableSince >= UNREACHABLE_AFTER_MS;
+    }).finally(() => {
+      clearTimeout(timer);
+      checkingServer = false;
+      nextServerCheckAt = Date.now() + SERVER_CHECK_INTERVAL_MS;
+    });
   }
 
   function changeBlocker(id, kind, requestID, present) {
@@ -501,9 +573,7 @@ function setup(api) {
         next.delete(key);
       }
     }
-    const changed = (blockers.size > 0) !== (next.size > 0);
     blockers = next;
-    return changed;
   }
 
   function syncSelection() {
@@ -516,14 +586,16 @@ function setup(api) {
       nextSelectionAt = 0;
       blockers.clear();
       blockerChanges.clear();
+      reported = undefined;
+      backgroundSeenAt = 0;
       if (id) {
         state = api.data.session.status(id) === "running" ? "working" : "idle";
       }
     }
     if (!id) return;
-    const blockersChanged = reconcileBlockers();
+    reconcileBlockers();
     if (Date.now() < nextSelectionAt) {
-      if (blockersChanged) publish();
+      if (currentState() !== reported) publish();
       return;
     }
     enqueue(undefined);
@@ -572,6 +644,7 @@ function setup(api) {
       case "session.execution.started":
         if (id !== selected) return;
         state = "working";
+        backgroundSeenAt = 0;
         break;
       case "session.execution.succeeded":
       case "session.execution.interrupted":
@@ -590,7 +663,11 @@ function setup(api) {
 
   const unsubscribe = api.data.listen(receive);
   syncSelection();
-  const poll = setInterval(syncSelection, ROUTE_POLL_INTERVAL_MS);
+  const poll = setInterval(() => {
+    syncSelection();
+    reconcileExecution();
+    checkServer();
+  }, ROUTE_POLL_INTERVAL_MS);
   return () => {
     disposed = true;
     generation += 1;

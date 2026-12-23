@@ -248,6 +248,10 @@ function v2Api() {
   const listeners = new Set<(event: unknown) => void>();
   const permissions = new Map<string, Array<{ id: string }> | undefined>();
   const forms = new Map<string, Array<{ id: string }> | undefined>();
+  const running = new Set<string>();
+  const jobs = new Map<string, { id: string; persistent?: boolean }>();
+  const droppedJobs = new Set<string>();
+  let reachable = true;
   return {
     api: {
       ui: { router: { current: () => route } },
@@ -255,9 +259,18 @@ function v2Api() {
         session: {
           get: (id: string) => sessions.get(id),
           family: () => [...sessions.keys()],
-          status: () => "idle",
+          status: (id: string) => running.has(id) ? "running" : "idle",
+          sync: async () => { if (!reachable) throw new Error("server unreachable"); },
           permission: { list: (id: string) => permissions.get(id) },
           form: { list: (id: string) => forms.get(id) },
+        },
+        job: {
+          list: () => [...jobs.values()],
+          invalidate: () => {},
+          sync: async () => {
+            if (!reachable) throw new Error("server unreachable");
+            for (const id of droppedJobs) jobs.delete(id);
+          },
         },
         listen: (handler: (event: unknown) => void) => {
           listeners.add(handler);
@@ -268,8 +281,16 @@ function v2Api() {
     select(sessionID: string) { route = { type: "session", sessionID }; },
     home() { route = { type: "home", sessionID: "" }; },
     emit(type: string, data?: object) {
+      // OpenCode's own cache listens to the same events.
+      const id = (data as { sessionID?: string } | undefined)?.sessionID;
+      if (id && type === "session.execution.started") running.add(id);
+      else if (id && type.startsWith("session.execution.")) running.delete(id);
       for (const listener of listeners) listener({ details: { type, data } });
     },
+    setReachable(value: boolean) { reachable = value; },
+    running,
+    jobs,
+    droppedJobs,
     listeners,
     sessions,
     permissions,
@@ -277,6 +298,7 @@ function v2Api() {
   };
 }
 
+const BACKGROUND_SETTLED_MS = 1_500;
 const flushReports = () => new Promise((resolve) => setTimeout(resolve, 10));
 const states = () => requests.filter((r) => requestParam(r, "state") !== undefined)
   .map((r) => requestParam(r, "state"));
@@ -701,3 +723,108 @@ test("V2 resends the latest state after a failed delivery", async () => {
   expect(states().at(-1)).toBe("idle");
   dispose();
 });
+
+async function startV2() {
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  requests.length = 0;
+  return tui;
+}
+
+const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("V2 keeps working until the last subagent ends, however it ends", async () => {
+  for (const terminal of ["succeeded", "interrupted", "failed"]) {
+    const tui = await startV2();
+    tui.sessions.set("grandchild", { id: "grandchild", parentID: "child" });
+    tui.emit("session.execution.started", { sessionID: "a" });
+    tui.emit("session.execution.started", { sessionID: "child" });
+    tui.emit("session.execution.started", { sessionID: "grandchild" });
+    tui.emit("session.execution.succeeded", { sessionID: "a" });
+    await settle();
+    expect(new Set(states())).toEqual(new Set(["working"]));
+    tui.emit(`session.execution.${terminal}`, { sessionID: "child" });
+    await settle();
+    expect(new Set(states())).toEqual(new Set(["working"]));
+    tui.emit(`session.execution.${terminal}`, { sessionID: "grandchild" });
+    await settle(BACKGROUND_SETTLED_MS);
+    expect(states().at(-1)).toBe("idle");
+    expect(requests.every((r) => requestParam(r, "agent_session_id") === "a")).toBe(true);
+  }
+}, 15_000);
+
+test("V2 keeps working while a background shell runs, but not for a persistent one", async () => {
+  const tui = await startV2();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  tui.jobs.set("shell", { id: "shell" });
+  tui.jobs.set("dev-server", { id: "dev-server", persistent: true });
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await settle();
+  expect(new Set(states())).toEqual(new Set(["working"]));
+  tui.jobs.delete("shell");
+  await settle(BACKGROUND_SETTLED_MS);
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("V2 finds background work that was already running when the session is opened", async () => {
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  tui.jobs.set("shell", { id: "shell" });
+  activeDisposers.push(await plugin.setup(tui.api));
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+});
+
+test("V2 does not report idle between background work and the turn it wakes", async () => {
+  const tui = await startV2();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  tui.emit("session.execution.started", { sessionID: "child" });
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  tui.emit("session.execution.succeeded", { sessionID: "child" });
+  await settle();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await settle();
+  expect(states()).not.toContain("idle");
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("V2 recovers an execution that ended while the server was away", async () => {
+  const tui = await startV2();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  // The cache is refreshed on reconnection; the missed events never arrive.
+  tui.running.clear();
+  await settle();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("V2 drops a job that a restarted server cancelled without an event", async () => {
+  const tui = await startV2();
+  tui.jobs.set("shell", { id: "shell" });
+  await settle();
+  expect(states().at(-1)).toBe("working");
+  tui.droppedJobs.add("shell");
+  await settle(4_000);
+  expect(states().at(-1)).toBe("idle");
+}, 15_000);
+
+test("V2 stops working when the server is gone and resumes when it returns", async () => {
+  const tui = await startV2();
+  tui.emit("session.execution.started", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.setReachable(false);
+  await settle(3_000);
+  expect(states().at(-1)).toBe("working");
+  await settle(6_000);
+  expect(states().at(-1)).toBe("idle");
+  tui.setReachable(true);
+  await settle(2_500);
+  expect(states().at(-1)).toBe("working");
+}, 20_000);

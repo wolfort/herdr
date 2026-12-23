@@ -59,10 +59,11 @@ pub(crate) fn add_cli_plugin(
     let path = config_dir.join("cli.json");
     check_config_target(&path)?;
     // OpenCode imports V1 TUI preferences (`tui.json`, `kv.json`) into cli.json on
-    // its first V2 start, but only while cli.json is absent. Defer registration
-    // while those sources still exist so we do not skip the migration; otherwise
-    // create cli.json ourselves, since OpenCode will never do it for a fresh V2
-    // install with nothing to migrate.
+    // its first V2 start, but only while cli.json is absent. Leave it absent
+    // while those sources still exist so we do not skip the migration (the caller
+    // then installs a discovered plugin instead); otherwise create cli.json
+    // ourselves, since OpenCode will never do it for a fresh V2 install with
+    // nothing to migrate.
     if !path.is_file() && cli_migration_pending(config_dir, state_dir) {
         return Ok(None);
     }

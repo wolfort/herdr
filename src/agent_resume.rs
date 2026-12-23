@@ -36,6 +36,12 @@ pub struct ReportedAgentResume {
 }
 
 impl ReportedAgentResume {
+    /// Reported by a launcher rather than by one of Herdr's own integrations, so
+    /// the OpenCode that then appears in the pane may be the one it started.
+    pub fn may_wrap_opencode(&self) -> bool {
+        !is_official_agent_source(&self.source, &self.agent)
+    }
+
     /// The same command can name different sessions in different directories,
     /// for example `agent --continue`, so the directory is part of its identity.
     pub fn plan(&self, cwd: &Path) -> AgentResumePlan {

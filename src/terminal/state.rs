@@ -560,10 +560,10 @@ impl TerminalState {
             }
             if !newer_custom_authority
                 && agent.is_some()
-                && self
-                    .reported_resume
-                    .as_ref()
-                    .is_some_and(|resume| crate::detect::parse_agent_label(&resume.agent) == agent)
+                && self.reported_resume.as_ref().is_some_and(|resume| {
+                    crate::detect::parse_agent_label(&resume.agent) == agent
+                        || (agent == Some(Agent::OpenCode) && resume.may_wrap_opencode())
+                })
             {
                 self.set_reported_resume(None);
             }
@@ -1930,13 +1930,21 @@ impl TerminalState {
 
     /// A reporter may own the resume command when it holds the pane, or when it
     /// is an agent Herdr currently sees running there and can therefore see exit.
+    /// After a restore the reporter still owns the command that started it.
     pub fn can_record_reported_resume(&self, source: &str, agent_label: &str) -> bool {
         match self.hook_authority.as_ref() {
-            Some(authority) => authority.source == source && authority.agent_label == agent_label,
+            Some(authority) => {
+                (authority.source == source && authority.agent_label == agent_label)
+                    || (Self::is_opencode_integration(authority)
+                        && crate::detect::parse_agent_label(agent_label) == Some(Agent::OpenCode))
+            }
             None => {
-                self.recent_agent_process_exit.is_none()
+                (self.recent_agent_process_exit.is_none()
                     && self.detected_agent.is_some()
-                    && crate::detect::parse_agent_label(agent_label) == self.detected_agent
+                    && crate::detect::parse_agent_label(agent_label) == self.detected_agent)
+                    || self.reported_resume.as_ref().is_some_and(|resume| {
+                        resume.source == source && resume.agent == agent_label
+                    })
             }
         }
     }
@@ -1992,17 +2000,27 @@ impl TerminalState {
         self.reported_resume_revision
     }
 
-    /// Drops the command once a different agent holds the pane.
+    fn is_opencode_integration(authority: &HookAuthority) -> bool {
+        (authority.source.as_str(), authority.agent_label.as_str())
+            == ("herdr:opencode", "opencode")
+    }
+
+    /// Drops the command once a different agent holds the pane. OpenCode started
+    /// by the reporter is not a different agent: its integration reports on its
+    /// own, and must not replace the launcher with a plain `opencode --session`.
     pub fn reconcile_reported_resume(&mut self) {
         let Some(resume) = self.reported_resume.as_ref() else {
             return;
         };
+        let wraps_opencode = resume.may_wrap_opencode();
         let other_authority = self.hook_authority.as_ref().is_some_and(|authority| {
-            authority.source != resume.source || authority.agent_label != resume.agent
+            (authority.source != resume.source || authority.agent_label != resume.agent)
+                && !(wraps_opencode && Self::is_opencode_integration(authority))
         });
-        let other_process = self
-            .detected_agent
-            .is_some_and(|agent| crate::detect::agent_label(agent) != resume.agent);
+        let other_process = self.detected_agent.is_some_and(|agent| {
+            crate::detect::agent_label(agent) != resume.agent
+                && !(wraps_opencode && agent == Agent::OpenCode)
+        });
         if other_authority || other_process {
             self.set_reported_resume(None);
         }

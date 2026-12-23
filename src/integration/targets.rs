@@ -487,6 +487,15 @@ pub(crate) fn install_opencode() -> io::Result<OpenCodeInstallPaths> {
         &opencode_state_dir()?,
         super::OPENCODE_V2_TUI_PLUGIN_SPEC,
     )?;
+    // OpenCode 2 also loads every directory in `plugins` that has a `tui`
+    // entrypoint, which works while cli.json has to stay absent.
+    let discovered_dir = plugins_dir.join(super::OPENCODE_V2_TUI_PLUGIN_DIR);
+    if cli_config_path.is_none() {
+        fs::create_dir_all(&discovered_dir)?;
+        fs::write(discovered_dir.join("tui.js"), OPENCODE_TUI_PLUGIN_ASSET)?;
+    } else {
+        remove_dir_all_if_exists(&discovered_dir)?;
+    }
 
     Ok(OpenCodeInstallPaths {
         plugin_path,
@@ -854,11 +863,14 @@ pub(crate) fn uninstall_opencode() -> io::Result<OpenCodeUninstallResult> {
         errors.push(err.to_string());
         false
     });
-    let v2_dir = dir.join(super::OPENCODE_V2_TUI_PLUGIN_DIR);
-    remove_dir_all_if_exists(&v2_dir).unwrap_or_else(|err| {
-        errors.push(format!("failed to remove {}: {err}", v2_dir.display()));
-        false
-    });
+    for v2_dir in [dir.clone(), dir.join("plugins")]
+        .map(|parent| parent.join(super::OPENCODE_V2_TUI_PLUGIN_DIR))
+    {
+        remove_dir_all_if_exists(&v2_dir).unwrap_or_else(|err| {
+            errors.push(format!("failed to remove {}: {err}", v2_dir.display()));
+            false
+        });
+    }
     let updated_tui_configs =
         remove_tui_plugin(&dir, OPENCODE_TUI_PLUGIN_SPEC).unwrap_or_else(|err| {
             errors.push(err.to_string());
