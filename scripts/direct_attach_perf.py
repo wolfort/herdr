@@ -77,12 +77,16 @@ class Session:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        deadline = time.monotonic() + 30
-        while self.run("pane", "list", check=False) is None:
-            if time.monotonic() > deadline or self.server.poll() is not None:
-                raise SystemExit("server did not become ready")
-            time.sleep(0.1)
         self.dir = f"{self.root}/xdg/herdr/sessions/{self.name}"
+        deadline = time.monotonic() + 30
+        try:
+            while self.run("pane", "list", check=False) is None:
+                if time.monotonic() > deadline or self.server.poll() is not None:
+                    raise SystemExit("server did not become ready")
+                time.sleep(0.1)
+        except BaseException:
+            self.close()
+            raise
 
     def run(self, *args, check=True):
         done = subprocess.run(

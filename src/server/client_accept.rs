@@ -145,7 +145,11 @@ impl ClientAcceptWake {
 
 impl Drop for ClientAcceptWake {
     fn drop(&mut self) {
-        self.control = None;
+        // Closing alone would not reach the thread if a process started at the
+        // wrong moment had inherited this end.
+        if let Some(control) = self.control.take() {
+            let _ = control.shutdown(std::net::Shutdown::Both);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

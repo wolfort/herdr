@@ -274,6 +274,11 @@ fn cursor_position_visibility_and_shape_reach_an_observer() {
             runtime(server, id).test_process_pty_bytes(bytes);
             let (drawn, frame) = render_for(server, id, client);
             assert_eq!(drawn, 1);
+            // Windows reports the old cursor for another 100 ms.
+            let frame = frame.or_else(|| {
+                std::thread::sleep(Duration::from_millis(110));
+                render_for(server, id, client).1
+            });
             assert!(frame.is_some(), "{bytes:?} must reach the client");
         }
     });
