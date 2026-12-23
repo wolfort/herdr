@@ -60,7 +60,8 @@ jobs:
           - os: macos-latest
             kind: unix
             nextest_filter: not binary(live_handoff)
-          - os: windows-latest
+          # windows-latest ships an MSVC that needs Clang 22; Zig 0.16 bundles 21.
+          - os: windows-2022
             kind: windows
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -84,6 +85,12 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           components: rustfmt,clippy
           targets: x86_64-pc-windows-msvc
+
+      # The Windows images no longer ship unzip, which install-action needs.
+      - name: Install unzip
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: choco install unzip --no-progress --yes
 
       - name: Install Rust tools
         uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
