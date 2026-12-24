@@ -2,6 +2,22 @@
 
 Terminal based agent runtime for coding agents.
 
+## This repository is a fork (wolfort/herdr)
+
+Read this first. It overrides the upstream workflow rules below wherever they conflict.
+
+- This is the owner's own fork of `herdrdev/herdr`. The product lives on the `fork` branch;
+  `master` only mirrors upstream. Work on `fork`, never on `master`.
+- Commit and push straight to `fork`. Do not open issues or pull requests against
+  `herdrdev/herdr` unless the owner asks. The owner's own agent instructions apply to commit
+  messages and approvals; the maintainer and external-contributor workflows below do not.
+- Releases come from the manual `Fork release` workflow (`.github/workflows/fork-release.yml`).
+  It rebases `fork` onto an upstream tag and force-pushes it, then publishes `vX.Y.Z-fork.N`,
+  which `herdr update` reads. After a release, fetch and move local work onto the new
+  `origin/fork` instead of merging the old history.
+- Plans, research and decisions go to the owner's home repository (`dom`, project page
+  `projekty/warsztat/narzedzia/herdr.md`), not to the ignored `.local/prd/`.
+
 ## Scope and Audience
 
 These instructions are layered.
