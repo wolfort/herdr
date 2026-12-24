@@ -12,6 +12,7 @@ const SELECTION_RETRY_DELAYS_MS = [100, 400, 1_000];
 // OpenCode wakes the parent session shortly after its background work ends.
 const BACKGROUND_SETTLE_MS = 1_000;
 const SERVER_CHECK_INTERVAL_MS = 2_000;
+const SERVER_CHECK_TIMEOUT_MS = 10_000;
 const UNREACHABLE_AFTER_MS = 5_000;
 
 function requestOnce(sessionID, state, seq, isCurrent = () => true) {
@@ -423,7 +424,8 @@ function setup(api) {
   let retryTimer;
   let checkingServer = false;
   let nextServerCheckAt = 0;
-  let unreachableSince;
+  let serverSeenAt = Date.now();
+  let failedServerChecks = 0;
   let unreachable = false;
   const sessions = new Map();
   let blockers = new Map();
@@ -503,9 +505,17 @@ function setup(api) {
     if (currentState() !== reported) publish();
   }
 
+  // Any event or answer, however late, proves that the server is alive.
+  function serverSeen() {
+    serverSeenAt = Date.now();
+    failedServerChecks = 0;
+    unreachable = false;
+  }
+
   // The cache alone could show work forever: while the server is gone nothing
   // updates it, and jobs that a restarted server drops end without an event.
   // Syncing a cached session sends no request until the connection drops.
+  // One failed check may be a busy server, so it takes two in a row.
   function checkServer() {
     const now = Date.now();
     if (!selected || checkingServer || now < nextServerCheckAt) return;
@@ -513,7 +523,7 @@ function setup(api) {
     checkingServer = true;
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("server check timed out")), UNREACHABLE_AFTER_MS);
+      timer = setTimeout(() => reject(new Error("server check timed out")), SERVER_CHECK_TIMEOUT_MS);
       timer.unref?.();
     });
     const sessionID = selected;
@@ -524,13 +534,11 @@ function setup(api) {
         await job.sync(sessionID).catch(() => {});
       }
       await api.data.session.sync(sessionID);
+      serverSeen();
     });
-    Promise.race([sync, timeout]).then(() => {
-      unreachableSince = undefined;
-      unreachable = false;
-    }, () => {
-      unreachableSince ??= now;
-      unreachable = Date.now() - unreachableSince >= UNREACHABLE_AFTER_MS;
+    Promise.race([sync, timeout]).catch(() => {
+      failedServerChecks += 1;
+      unreachable = failedServerChecks > 1 && Date.now() - serverSeenAt >= UNREACHABLE_AFTER_MS;
     }).finally(() => {
       clearTimeout(timer);
       checkingServer = false;
@@ -606,6 +614,7 @@ function setup(api) {
 
   function receive({ details: event }) {
     if (disposed) return;
+    serverSeen();
     const data = event.data;
     if (data == null) return;
     if (event.type === "session.created") {

@@ -64,7 +64,7 @@ Put the command that resumes the current session after `--`. Include the options
   -- my-agent --resume "$SESSION_ID" --model my-model
 ```
 
-You can attach the command to any state report, or send it with `pane report-agent-session` when only the session changes. Report it again whenever your agent switches sessions.
+You can attach the command to any state report, or send it with `pane report-agent-session` when only the session changes. Report it again whenever your agent switches sessions. This also applies to a launcher that runs OpenCode: Herdr's own integration reports the new session but not your command, so until the launcher reports again Herdr runs the previous one.
 
 After a Herdr server restart, Herdr opens the pane in the same directory and runs that command there. The command must follow these rules:
 

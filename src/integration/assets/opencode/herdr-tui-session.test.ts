@@ -252,6 +252,7 @@ function v2Api() {
   const jobs = new Map<string, { id: string; persistent?: boolean }>();
   const droppedJobs = new Set<string>();
   let reachable = true;
+  let latency = 0;
   return {
     api: {
       ui: { router: { current: () => route } },
@@ -268,6 +269,7 @@ function v2Api() {
           list: () => [...jobs.values()],
           invalidate: () => {},
           sync: async () => {
+            if (latency) await new Promise((resolve) => setTimeout(resolve, latency).unref());
             if (!reachable) throw new Error("server unreachable");
             for (const id of droppedJobs) jobs.delete(id);
           },
@@ -288,6 +290,7 @@ function v2Api() {
       for (const listener of listeners) listener({ details: { type, data } });
     },
     setReachable(value: boolean) { reachable = value; },
+    setLatency(value: number) { latency = value; },
     running,
     jobs,
     droppedJobs,
@@ -828,3 +831,27 @@ test("V2 stops working when the server is gone and resumes when it returns", asy
   await settle(2_500);
   expect(states().at(-1)).toBe("working");
 }, 20_000);
+
+test("V2 keeps working through slow answers", async () => {
+  const tui = await startV2();
+  tui.setLatency(6_000);
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await settle(15_000);
+  expect(new Set(states())).toEqual(new Set(["working"]));
+}, 30_000);
+
+test("V2 stops working when the server hangs, but not while events arrive", async () => {
+  const tui = await startV2();
+  tui.setLatency(1_000_000);
+  tui.emit("session.execution.started", { sessionID: "a" });
+  const events = setInterval(() => tui.emit("session.text.delta", { sessionID: "a" }), 500);
+  await settle(26_000);
+  clearInterval(events);
+  expect(new Set(states())).toEqual(new Set(["working"]));
+  await settle(26_000);
+  expect(states().at(-1)).toBe("idle");
+  // Any event proves that the server is back.
+  tui.emit("session.text.delta", { sessionID: "a" });
+  await settle();
+  expect(states().at(-1)).toBe("working");
+}, 70_000);

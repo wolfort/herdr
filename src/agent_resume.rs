@@ -36,10 +36,14 @@ pub struct ReportedAgentResume {
 }
 
 impl ReportedAgentResume {
-    /// Reported by a launcher rather than by one of Herdr's own integrations, so
-    /// the OpenCode that then appears in the pane may be the one it started.
-    pub fn may_wrap_opencode(&self) -> bool {
-        !is_official_agent_source(&self.source, &self.agent)
+    pub fn may_launch_opencode(&self) -> bool {
+        may_launch_opencode(&self.source, &self.agent)
+    }
+
+    pub fn names_opencode(&self) -> bool {
+        names_opencode(&self.source)
+            || names_opencode(&self.agent)
+            || self.argv.first().is_some_and(|arg| names_opencode(arg))
     }
 
     /// The same command can name different sessions in different directories,
@@ -57,6 +61,18 @@ impl ReportedAgentResume {
             ),
         }
     }
+}
+
+/// A launcher reports under OpenCode's label or its own, never under the label of
+/// another agent that Herdr knows or as one of Herdr's own integrations.
+pub fn may_launch_opencode(source: &str, agent: &str) -> bool {
+    !is_official_agent_source(source, agent)
+        && crate::detect::parse_agent_label(agent)
+            .is_none_or(|agent| agent == crate::detect::Agent::OpenCode)
+}
+
+pub fn names_opencode(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("opencode")
 }
 
 /// Restore types the command into the pane's shell, so the executable must be a
@@ -99,6 +115,14 @@ pub struct PersistedAgentSession {
     pub source: String,
     pub agent: String,
     pub session_ref: AgentSessionRef,
+}
+
+/// A native session that a launcher's command opened, so it must never resume
+/// without that command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedAgentSession {
+    pub session: PersistedAgentSession,
+    pub resume: ReportedAgentResume,
 }
 
 impl AgentSessionRef {

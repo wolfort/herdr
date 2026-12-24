@@ -454,6 +454,7 @@ fn unavailable_restored_terminal(
         if let Some(session) = restored_terminal_agent_session(saved_native_session(pane), false) {
             terminal.set_persisted_agent_session(session);
         }
+        terminal.restore_guarded_agent_sessions(saved_guarded_sessions(pane));
         if let Some(resume) = saved_reported_resume(pane) {
             terminal.restore_reported_resume(reported_resume_from_snapshot(resume));
         }
@@ -540,6 +541,7 @@ fn restore_tab(
         let saved_launch_argv = saved_pane.and_then(|p| p.launch_argv.clone());
         let saved_agent_session = saved_pane.and_then(saved_native_session);
         let saved_agent_resume = saved_pane.and_then(saved_reported_resume);
+        let saved_guarded_sessions = saved_pane.map(saved_guarded_sessions).unwrap_or_default();
         let saved_history =
             old_id.and_then(|old_id| history.and_then(|history| history.panes.get(old_id)));
         let startup = {
@@ -555,11 +557,15 @@ fn restore_tab(
                 &mut agent_restore,
             )
         };
+        // A pane handed over alive keeps running its agent, so an equal command
+        // in another pane does not make it a duplicate.
+        let duplicate_agent_session =
+            startup.duplicate_agent_session && !(has_import && saved_agent_resume.is_some());
         let restored_agent_resume = saved_agent_resume
-            .filter(|_| !startup.duplicate_agent_session)
+            .filter(|_| !duplicate_agent_session)
             .map(reported_resume_from_snapshot);
         let restored_agent_session =
-            restored_terminal_agent_session(saved_agent_session, startup.duplicate_agent_session);
+            restored_terminal_agent_session(saved_agent_session, duplicate_agent_session);
         let initial_restore_agent = startup
             .restore_plan
             .as_ref()
@@ -599,6 +605,7 @@ fn restore_tab(
             if let Some(session) = restored_agent_session {
                 terminal.set_persisted_agent_session(session);
             }
+            terminal.restore_guarded_agent_sessions(saved_guarded_sessions);
             if let Some(resume) = restored_agent_resume {
                 terminal.restore_reported_resume(resume);
             }
@@ -699,8 +706,13 @@ fn restore_tab(
                 if let Some(session) = restored_agent_session {
                     terminal.set_persisted_agent_session(session);
                 }
+                terminal.restore_guarded_agent_sessions(saved_guarded_sessions);
                 if let Some(resume) = restored_agent_resume {
-                    terminal.restore_reported_resume(resume);
+                    if was_imported {
+                        terminal.adopt_reported_resume(resume);
+                    } else {
+                        terminal.restore_reported_resume(resume);
+                    }
                 }
                 match (saved_agent_name, saved_managed_agent) {
                     (Some(agent_name), Some(agent)) if was_imported => {
@@ -862,12 +874,32 @@ fn pane_restore_startup<'a>(
     }
 }
 
-/// A pane saved with its own resume command never falls back to the native one,
+/// OpenCode saved with a launcher's command never falls back to the native one,
 /// also when the saved command is no longer usable.
 fn saved_native_session(pane: &super::snapshot::PaneSnapshot) -> Option<&PaneAgentSessionSnapshot> {
-    pane.agent_session
-        .as_ref()
-        .filter(|_| pane.agent_resume.is_none() || saved_reported_resume(pane).is_some())
+    pane.agent_session.as_ref().filter(|session| {
+        session.source != "herdr:opencode"
+            || saved_reported_resume(pane).is_some()
+            || !pane
+                .agent_resume
+                .as_ref()
+                .is_some_and(|resume| reported_resume_from_snapshot(resume).may_launch_opencode())
+    })
+}
+
+fn saved_guarded_sessions(
+    pane: &super::snapshot::PaneSnapshot,
+) -> Vec<crate::agent_resume::GuardedAgentSession> {
+    pane.guarded_agent_sessions
+        .iter()
+        .filter(|guarded| crate::agent_resume::validate_resume_argv(&guarded.resume.argv).is_ok())
+        .filter_map(|guarded| {
+            Some(crate::agent_resume::GuardedAgentSession {
+                session: persisted_agent_session_from_snapshot(&guarded.session)?,
+                resume: reported_resume_from_snapshot(&guarded.resume),
+            })
+        })
+        .collect()
 }
 
 fn saved_reported_resume(pane: &super::snapshot::PaneSnapshot) -> Option<&PaneAgentResumeSnapshot> {
@@ -1386,6 +1418,7 @@ mod tests {
                 agent: "opencode".into(),
                 argv: vec!["guarded-opencode".into(), "ses_1".into()],
             }),
+            guarded_agent_sessions: Vec::new(),
             launch_argv: None,
         };
         assert!(saved_native_session(&pane).is_some());
@@ -1393,6 +1426,22 @@ mod tests {
         assert!(saved_reported_resume(&pane).is_none());
         assert!(saved_native_session(&pane).is_none());
         pane.agent_resume = None;
+        assert!(saved_native_session(&pane).is_some());
+    }
+
+    #[test]
+    fn unusable_reported_resume_of_another_agent_still_allows_its_native_session() {
+        let pane: super::super::snapshot::PaneSnapshot =
+            serde_json::from_value(serde_json::json!({
+                "cwd": "/project",
+                "agent_session": {
+                    "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "a"
+                },
+                "agent_resume": {
+                    "source": "my", "agent": "claude", "argv": ["/not/a/plain/command"]
+                }
+            }))
+            .unwrap();
         assert!(saved_native_session(&pane).is_some());
     }
 
@@ -1589,6 +1638,7 @@ mod tests {
                                 value: "opencode-session".into(),
                             }),
                             agent_resume: None,
+                            guarded_agent_sessions: Vec::new(),
                             launch_argv: None,
                         },
                     )]),
@@ -1671,6 +1721,7 @@ mod tests {
                                 managed_agent_kind: None,
                                 agent_session: None,
                                 agent_resume: None,
+                                guarded_agent_sessions: Vec::new(),
                                 launch_argv: None,
                             },
                         ),
@@ -1683,6 +1734,7 @@ mod tests {
                                 managed_agent_kind: None,
                                 agent_session: None,
                                 agent_resume: None,
+                                guarded_agent_sessions: Vec::new(),
                                 launch_argv: None,
                             },
                         ),
@@ -1737,6 +1789,7 @@ mod tests {
                     managed_agent_kind: None,
                     agent_session: None,
                     agent_resume: None,
+                    guarded_agent_sessions: Vec::new(),
                     launch_argv: None,
                 },
             )
@@ -1753,6 +1806,7 @@ mod tests {
                 value: "codex-session".into(),
             }),
             agent_resume: None,
+            guarded_agent_sessions: Vec::new(),
             launch_argv: None,
         };
         let snapshot = SessionSnapshot {
@@ -1905,6 +1959,7 @@ mod tests {
                                 value: "codex-session".into(),
                             }),
                             agent_resume: None,
+                            guarded_agent_sessions: Vec::new(),
                             launch_argv: None,
                         },
                     )]),
@@ -2081,6 +2136,115 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn live_handoff_keeps_the_resume_command_of_every_live_pane() {
+        for label in ["opencode", "guarded-opencode"] {
+            // Two panes in one directory were started with the same command.
+            let (snapshot, _) = snapshot_with_saved_pane_history();
+            let mut saved = serde_json::to_value(&snapshot).unwrap();
+            let mut second = saved["workspaces"][0].clone();
+            second["id"] = "second".into();
+            saved["workspaces"].as_array_mut().unwrap().push(second);
+            let snapshot: SessionSnapshot = serde_json::from_value(saved).unwrap();
+            let (events, _events_rx) = mpsc::channel(32);
+            let restart = |snapshot: &SessionSnapshot, resume: bool| {
+                restore(
+                    snapshot,
+                    None,
+                    24,
+                    80,
+                    4096,
+                    test_restore_shell(),
+                    crate::config::ShellModeConfig::NonLogin,
+                    resume,
+                    events.clone(),
+                    Arc::new(Notify::new()),
+                    Arc::new(RenderSignal::new()),
+                )
+            };
+            let (workspaces, mut terminals, runtimes) = restart(&snapshot, false);
+            assert_eq!(terminals.len(), 2);
+            let session_ref = crate::agent_resume::AgentSessionRef::id("ses_1").unwrap();
+            for terminal in terminals.values_mut() {
+                terminal.set_detected_agent_process_at(
+                    crate::detect::Agent::OpenCode,
+                    std::time::Instant::now(),
+                );
+                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr:opencode".into(),
+                    agent: "opencode".into(),
+                    session_ref: session_ref.clone(),
+                });
+                terminal.set_hook_authority_with_session_ref(
+                    "herdr:opencode".into(),
+                    "opencode".into(),
+                    AgentState::Working,
+                    None,
+                    Some(session_ref.clone()),
+                    Some(1),
+                );
+                terminal.restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+                    source: "launcher".into(),
+                    agent: label.into(),
+                    argv: vec!["guarded-opencode".into(), "--continue".into()],
+                });
+            }
+
+            let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+            let snapshot = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
+            let mut imports = HashMap::new();
+            for workspace in &workspaces {
+                let (pane_id, pane) = workspace.tabs[0].panes.iter().next().unwrap();
+                let runtime = runtimes.get(&pane.attached_terminal_id).unwrap();
+                runtime
+                    .pause_handoff_reader(std::time::Duration::from_secs(2))
+                    .unwrap();
+                let mut state = runtime.handoff_runtime_state(pane_id.raw());
+                state.agent_state = terminals[&pane.attached_terminal_id].handoff_agent_state();
+                imports.insert(
+                    pane_id.raw(),
+                    crate::handoff_runtime::ImportedHandoffRuntime {
+                        master_fd: runtime.duplicate_handoff_fd().unwrap(),
+                        state,
+                    },
+                );
+            }
+            let (workspaces, terminals, handed_over) = restore_handoff(
+                &snapshot,
+                4096,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                &mut imports,
+                events.clone(),
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            )
+            .unwrap();
+            for terminal in terminals.values() {
+                assert_eq!(
+                    terminal
+                        .reported_resume()
+                        .map(|resume| resume.argv.join(" "))
+                        .as_deref(),
+                    Some("guarded-opencode --continue"),
+                    "{label}: a live pane lost its command"
+                );
+            }
+
+            let handed_over = crate::terminal::TerminalRuntimeRegistry::from(handed_over);
+            let snapshot =
+                crate::persist::capture(&workspaces, &terminals, &handed_over, Some(0), 0);
+            let (_, terminals, _runtimes) = restart(&snapshot, true);
+            let commands: Vec<_> = terminals
+                .values()
+                .filter_map(|terminal| terminal.pending_agent_resume_plan.as_ref())
+                .map(|plan| plan.argv.join(" "))
+                .collect();
+            assert_eq!(commands, ["guarded-opencode --continue"], "{label}");
+        }
+    }
+
+    #[tokio::test]
     async fn restore_seeds_saved_pane_history_into_runtime() {
         let (snapshot, history) = snapshot_with_saved_pane_history();
         let (events, _events_rx) = mpsc::channel(8);
@@ -2211,6 +2375,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 agent_resume: None,
+                guarded_agent_sessions: Vec::new(),
                 launch_argv: None,
             },
         );

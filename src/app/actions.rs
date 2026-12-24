@@ -3773,7 +3773,11 @@ mod tests {
     }
 
     fn report_opencode_plugin(state: &mut AppState, pane_id: PaneId, seq: u64) {
-        let session_ref = crate::agent_resume::AgentSessionRef::id("ses_1");
+        report_opencode_session(state, pane_id, "ses_1", seq);
+    }
+
+    fn report_opencode_session(state: &mut AppState, pane_id: PaneId, session: &str, seq: u64) {
+        let session_ref = crate::agent_resume::AgentSessionRef::id(session);
         state.handle_app_event(AppEvent::AgentSessionReported {
             pane_id,
             source: "herdr:opencode".into(),
@@ -3803,19 +3807,35 @@ mod tests {
             seq: None,
             session_ref: None,
         });
+        report_opencode_resume(state, pane_id, label, "ses_1");
+    }
+
+    fn report_opencode_resume(state: &mut AppState, pane_id: PaneId, label: &str, session: &str) {
         state.handle_app_event(AppEvent::AgentResumeReported {
             pane_id,
             source: "launcher".into(),
             agent_label: label.into(),
             seq: None,
-            argv: vec!["guarded-opencode".into(), "ses_1".into()],
+            argv: vec!["guarded-opencode".into(), session.into()],
         });
     }
 
-    fn detect_opencode(state: &mut AppState, pane_id: PaneId, process_exited: bool) {
+    #[cfg(unix)]
+    fn report_claude_session(state: &mut AppState, pane_id: PaneId) {
+        state.handle_app_event(AppEvent::AgentSessionReported {
+            pane_id,
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            seq: Some(1),
+            session_ref: crate::agent_resume::AgentSessionRef::id("claude-session"),
+            session_start_source: Some("startup".into()),
+        });
+    }
+
+    fn detect_agent(state: &mut AppState, pane_id: PaneId, agent: Agent, process_exited: bool) {
         state.handle_app_event(AppEvent::StateChanged {
             pane_id,
-            agent: Some(Agent::OpenCode),
+            agent: Some(agent),
             state: AgentState::Idle,
             visible_blocker: false,
             visible_working: false,
@@ -3830,16 +3850,17 @@ mod tests {
             ("opencode", false),
             ("guarded-opencode", false),
             ("opencode", true),
+            ("guarded-opencode", true),
         ] {
             let mut state = app_with_workspaces(&["one"]);
             let (pane_id, terminal_id) = first_pane_terminal(&state);
             if plugin_first {
-                detect_opencode(&mut state, pane_id, false);
+                detect_agent(&mut state, pane_id, Agent::OpenCode, false);
                 report_opencode_plugin(&mut state, pane_id, 1);
                 report_opencode_launcher(&mut state, pane_id, label);
             } else {
                 report_opencode_launcher(&mut state, pane_id, label);
-                detect_opencode(&mut state, pane_id, false);
+                detect_agent(&mut state, pane_id, Agent::OpenCode, false);
                 report_opencode_plugin(&mut state, pane_id, 1);
             }
             report_opencode_plugin(&mut state, pane_id, 2);
@@ -3854,16 +3875,203 @@ mod tests {
                 "{label} {plugin_first}"
             );
 
-            // Quitting OpenCode ends the guarded session; a later plain
-            // `opencode` in this pane resumes on its own.
-            detect_opencode(&mut state, pane_id, true);
+            // The launcher reports again when OpenCode switches sessions.
+            report_opencode_session(&mut state, pane_id, "ses_2", 3);
+            report_opencode_resume(&mut state, pane_id, label, "ses_2");
+            let resume = state.terminals[&terminal_id].reported_resume();
+            assert_eq!(
+                resume.map(|resume| resume.argv.join(" ")).as_deref(),
+                Some("guarded-opencode ses_2"),
+                "{label} {plugin_first}"
+            );
+
+            // Quitting OpenCode ends the guarded session; a new conversation in
+            // a plain `opencode` resumes on its own.
+            detect_agent(&mut state, pane_id, Agent::OpenCode, true);
             assert!(state.terminals[&terminal_id].reported_resume().is_none());
-            detect_opencode(&mut state, pane_id, false);
-            report_opencode_plugin(&mut state, pane_id, 3);
+            detect_agent(&mut state, pane_id, Agent::OpenCode, false);
+            report_opencode_session(&mut state, pane_id, "ses_9", 4);
             let terminal = &state.terminals[&terminal_id];
             assert!(terminal.reported_resume().is_none());
             assert!(
                 terminal.persisted_agent_session.is_some() || terminal.hook_authority.is_some()
+            );
+        }
+    }
+
+    /// Restarts the server on what it saved and returns the command it runs in
+    /// the only pane.
+    #[cfg(unix)]
+    fn restart_server(state: &mut AppState) -> Option<String> {
+        for terminal in state.terminals.values_mut() {
+            terminal.cwd = std::env::temp_dir();
+        }
+        let snapshot = crate::persist::capture(
+            &state.workspaces,
+            &state.terminals,
+            &crate::terminal::TerminalRuntimeRegistry::default(),
+            Some(0),
+            0,
+        );
+        let snapshot = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let (workspaces, terminals, _runtimes) = crate::persist::restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            "/bin/sh",
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            tokio::sync::mpsc::channel(32).0,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+        );
+        state.workspaces = workspaces;
+        state.terminals = terminals;
+        let plan = state
+            .terminals
+            .values_mut()
+            .next()
+            .unwrap()
+            .pending_agent_resume_plan
+            .take();
+        plan.map(|plan| plan.argv.join(" "))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_opencode_session_never_resumes_without_its_command() {
+        type Step = fn(&mut AppState, PaneId, &str);
+        // Each sequence starts in a pane whose launcher reported its command
+        // for `ses_1` and ends with that session saved or running again.
+        let sequences: [(&str, Step); 9] = [
+            (
+                "command fails after a restart, then another agent",
+                |state, _, _| {
+                    restart_server(state);
+                    let (pane_id, _) = first_pane_terminal(state);
+                    detect_agent(state, pane_id, Agent::Claude, false);
+                },
+            ),
+            ("that agent exits again", |state, _, _| {
+                restart_server(state);
+                let (pane_id, _) = first_pane_terminal(state);
+                detect_agent(state, pane_id, Agent::Claude, false);
+                detect_agent(state, pane_id, Agent::Claude, true);
+            }),
+            ("suspended for another agent", |state, pane_id, _| {
+                detect_agent(state, pane_id, Agent::Claude, false);
+            }),
+            (
+                "suspended and back in the foreground",
+                |state, pane_id, _| {
+                    detect_agent(state, pane_id, Agent::Claude, false);
+                    detect_agent(state, pane_id, Agent::Claude, true);
+                    detect_agent(state, pane_id, Agent::OpenCode, false);
+                    report_opencode_plugin(state, pane_id, 5);
+                },
+            ),
+            (
+                "suspended for an agent with its own session",
+                |state, pane_id, _| {
+                    detect_agent(state, pane_id, Agent::Claude, false);
+                    report_claude_session(state, pane_id);
+                    detect_agent(state, pane_id, Agent::Claude, true);
+                    detect_agent(state, pane_id, Agent::OpenCode, false);
+                    report_opencode_plugin(state, pane_id, 5);
+                },
+            ),
+            ("exit was observed by mistake", |state, pane_id, _| {
+                detect_agent(state, pane_id, Agent::OpenCode, true);
+                detect_agent(state, pane_id, Agent::OpenCode, false);
+                report_opencode_plugin(state, pane_id, 5);
+            }),
+            ("launcher released the pane", |state, pane_id, label| {
+                state.handle_app_event(AppEvent::HookAgentReleased {
+                    pane_id,
+                    source: "launcher".into(),
+                    agent_label: label.into(),
+                    known_agent: None,
+                    seq: None,
+                });
+                report_opencode_plugin(state, pane_id, 5);
+            }),
+            ("authority was cleared", |state, pane_id, _| {
+                state.handle_app_event(AppEvent::HookAuthorityCleared {
+                    pane_id,
+                    source: None,
+                    seq: None,
+                });
+                report_opencode_plugin(state, pane_id, 5);
+            }),
+            (
+                "reopened without the launcher after a restart",
+                |state, pane_id, _| {
+                    detect_agent(state, pane_id, Agent::OpenCode, true);
+                    restart_server(state);
+                    let (pane_id, _) = first_pane_terminal(state);
+                    detect_agent(state, pane_id, Agent::OpenCode, false);
+                    report_opencode_plugin(state, pane_id, 5);
+                },
+            ),
+        ];
+        let mut bare = Vec::new();
+        for (name, sequence) in sequences {
+            for label in ["opencode", "guarded-opencode"] {
+                let mut state = app_with_workspaces(&["one"]);
+                let (pane_id, _) = first_pane_terminal(&state);
+                report_opencode_launcher(&mut state, pane_id, label);
+                detect_agent(&mut state, pane_id, Agent::OpenCode, false);
+                report_opencode_plugin(&mut state, pane_id, 1);
+                sequence(&mut state, pane_id, label);
+                for restart in 1..=2 {
+                    let command = restart_server(&mut state);
+                    if command.as_deref() != Some("guarded-opencode ses_1") {
+                        bare.push(format!("{name}, {label}, restart {restart}: {command:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bare.is_empty(), "{bare:#?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commands_of_other_agents_do_not_hold_on_to_a_pane_that_runs_opencode() {
+        for (source, label) in [
+            ("prime-agent", "prime-agent"),
+            ("my", "claude"),
+            ("herdr:pi", "pi"),
+        ] {
+            let mut state = app_with_workspaces(&["one"]);
+            let (_, terminal_id) = first_pane_terminal(&state);
+            state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+                    source: source.into(),
+                    agent: label.into(),
+                    argv: vec!["prime-agent".into(), "--resume".into(), "a".into()],
+                });
+            assert_eq!(
+                restart_server(&mut state).as_deref(),
+                Some("prime-agent --resume a")
+            );
+
+            // The command fails and the user starts a plain OpenCode instead.
+            let (pane_id, _) = first_pane_terminal(&state);
+            let detected = state.terminals.values().next().unwrap().detected_agent;
+            if let Some(agent) = detected {
+                detect_agent(&mut state, pane_id, agent, true);
+            }
+            detect_agent(&mut state, pane_id, Agent::OpenCode, false);
+            report_opencode_plugin(&mut state, pane_id, 1);
+            assert_eq!(
+                restart_server(&mut state).as_deref(),
+                Some("opencode --session ses_1"),
+                "{label}"
             );
         }
     }

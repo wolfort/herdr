@@ -203,7 +203,7 @@ V1 TUI 跟踪窗格选中的会话及其后代。只要其中任何会话仍在�
 
 本地 V1 的 `opencode run` 和 `opencode --mini` 保留原有服务端钩子；此变更不会为 Mini 或无界面客户端添加窗格本地的生命周期上报。更新集成后，请同时重启共享 OpenCode 服务器及其 TUI，避免旧服务端上报覆盖窗格本地状态。
 
-该插件在 OpenCode 运行于 Herdr 窗格内时上报生命周期状态和会话身份。在 OpenCode 发出携带会话信息的事件后,Herdr 可以用上报的会话 id 通过 `opencode --session <id>` 恢复该窗格。如果启动器上报了自己的[恢复命令](/zh-cn/docs/add-herdr-support/),在 OpenCode 退出之前 Herdr 只使用该命令,即使它执行失败也是如此。插件未安装时,屏幕清单检测仍然可用。
+该插件在 OpenCode 运行于 Herdr 窗格内时上报生命周期状态和会话身份。在 OpenCode 发出携带会话信息的事件后,Herdr 可以用上报的会话 id 通过 `opencode --session <id>` 恢复该窗格。如果启动器上报了自己的[恢复命令](/zh-cn/docs/add-herdr-support/),对于在该窗格中由它打开的会话,Herdr 只用该命令恢复,即使命令执行失败或窗格被其他智能体使用过也是如此。插件未安装时,屏幕清单检测仍然可用。
 
 ## Kilo Code CLI
 

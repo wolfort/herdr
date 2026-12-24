@@ -109,6 +109,8 @@ pub struct PaneSnapshot {
     pub agent_session: Option<PaneAgentSessionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_resume: Option<PaneAgentResumeSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded_agent_sessions: Vec<PaneGuardedAgentSessionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_argv: Option<Vec<String>>,
 }
@@ -118,6 +120,34 @@ pub struct PaneAgentResumeSnapshot {
     pub source: String,
     pub agent: String,
     pub argv: Vec<String>,
+}
+
+impl From<&crate::agent_resume::PersistedAgentSession> for PaneAgentSessionSnapshot {
+    fn from(session: &crate::agent_resume::PersistedAgentSession) -> Self {
+        Self {
+            source: session.source.clone(),
+            agent: session.agent.clone(),
+            kind: session.session_ref.kind,
+            value: session.session_ref.value.clone(),
+        }
+    }
+}
+
+impl From<&crate::agent_resume::ReportedAgentResume> for PaneAgentResumeSnapshot {
+    fn from(resume: &crate::agent_resume::ReportedAgentResume) -> Self {
+        Self {
+            source: resume.source.clone(),
+            agent: resume.agent.clone(),
+            argv: resume.argv.clone(),
+        }
+    }
+}
+
+/// A native session together with the only command that may resume it here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneGuardedAgentSessionSnapshot {
+    pub session: PaneAgentSessionSnapshot,
+    pub resume: PaneAgentResumeSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,20 +394,20 @@ fn capture_tab(
             terminal
                 .persisted_agent_session
                 .as_ref()
-                .map(|session| PaneAgentSessionSnapshot {
-                    source: session.source.clone(),
-                    agent: session.agent.clone(),
-                    kind: session.session_ref.kind,
-                    value: session.session_ref.value.clone(),
-                })
+                .map(PaneAgentSessionSnapshot::from)
         });
         let agent_resume = terminal
             .and_then(|terminal| terminal.reported_resume())
-            .map(|resume| PaneAgentResumeSnapshot {
-                source: resume.source.clone(),
-                agent: resume.agent.clone(),
-                argv: resume.argv.clone(),
-            });
+            .map(PaneAgentResumeSnapshot::from);
+        let guarded_agent_sessions = terminal
+            .map(|terminal| terminal.guarded_agent_sessions())
+            .unwrap_or_default()
+            .iter()
+            .map(|guarded| PaneGuardedAgentSessionSnapshot {
+                session: PaneAgentSessionSnapshot::from(&guarded.session),
+                resume: PaneAgentResumeSnapshot::from(&guarded.resume),
+            })
+            .collect();
         panes.insert(
             id.raw(),
             PaneSnapshot {
@@ -387,6 +417,7 @@ fn capture_tab(
                 managed_agent_kind,
                 agent_session,
                 agent_resume,
+                guarded_agent_sessions,
                 launch_argv,
             },
         );
@@ -706,6 +737,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 agent_resume: None,
+                guarded_agent_sessions: Vec::new(),
                 launch_argv: None,
             },
         );
@@ -718,6 +750,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 agent_resume: None,
+                guarded_agent_sessions: Vec::new(),
                 launch_argv: None,
             },
         );
@@ -1404,6 +1437,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 agent_resume: None,
+                guarded_agent_sessions: Vec::new(),
                 launch_argv: None,
             },
         );
@@ -1418,6 +1452,7 @@ mod tests {
                 managed_agent_kind: None,
                 agent_session: None,
                 agent_resume: None,
+                guarded_agent_sessions: Vec::new(),
                 launch_argv: None,
             },
         );

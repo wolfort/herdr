@@ -139,6 +139,10 @@ pub struct TerminalState {
     pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
     reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
     reported_resume_revision: u64,
+    /// The program that reported the command was running in this pane, as opposed
+    /// to a command that was only read back from disk.
+    reported_resume_live: bool,
+    guarded_agent_sessions: Vec<crate::agent_resume::GuardedAgentSession>,
     pub terminal_title: Option<String>,
     pub manual_label: Option<String>,
     pub agent_name: Option<String>,
@@ -179,6 +183,8 @@ impl TerminalState {
             persisted_agent_session: None,
             reported_resume: None,
             reported_resume_revision: 0,
+            reported_resume_live: false,
+            guarded_agent_sessions: Vec::new(),
             terminal_title: None,
             manual_label: None,
             agent_name: None,
@@ -562,7 +568,7 @@ impl TerminalState {
                 && agent.is_some()
                 && self.reported_resume.as_ref().is_some_and(|resume| {
                     crate::detect::parse_agent_label(&resume.agent) == agent
-                        || (agent == Some(Agent::OpenCode) && resume.may_wrap_opencode())
+                        || (agent == Some(Agent::OpenCode) && self.launches_opencode(resume))
                 })
             {
                 self.set_reported_resume(None);
@@ -1930,13 +1936,15 @@ impl TerminalState {
 
     /// A reporter may own the resume command when it holds the pane, or when it
     /// is an agent Herdr currently sees running there and can therefore see exit.
-    /// After a restore the reporter still owns the command that started it.
+    /// After a restore the reporter still owns the command that started it, and
+    /// a launcher may report after the OpenCode it started did.
     pub fn can_record_reported_resume(&self, source: &str, agent_label: &str) -> bool {
+        let may_launch_opencode = crate::agent_resume::may_launch_opencode(source, agent_label);
         match self.hook_authority.as_ref() {
             Some(authority) => {
                 (authority.source == source && authority.agent_label == agent_label)
-                    || (Self::is_opencode_integration(authority)
-                        && crate::detect::parse_agent_label(agent_label) == Some(Agent::OpenCode))
+                    || (may_launch_opencode
+                        && Self::is_opencode_integration(&authority.source, &authority.agent_label))
             }
             None => {
                 (self.recent_agent_process_exit.is_none()
@@ -1945,6 +1953,21 @@ impl TerminalState {
                     || self.reported_resume.as_ref().is_some_and(|resume| {
                         resume.source == source && resume.agent == agent_label
                     })
+                    || (may_launch_opencode && self.opencode_may_belong_to(source, agent_label))
+            }
+        }
+    }
+
+    /// OpenCode runs here, or its session is saved here and the reporter names
+    /// OpenCode, but the integration does not hold the pane at the moment.
+    fn opencode_may_belong_to(&self, source: &str, agent_label: &str) -> bool {
+        match self.detected_agent {
+            Some(Agent::OpenCode) => self.recent_agent_process_exit.is_none(),
+            Some(_) => false,
+            None => {
+                (crate::agent_resume::names_opencode(source)
+                    || crate::agent_resume::names_opencode(agent_label))
+                    && self.opencode_session().is_some()
             }
         }
     }
@@ -1983,6 +2006,7 @@ impl TerminalState {
             agent: agent_label.to_string(),
             argv,
         };
+        self.reported_resume_live = true;
         if self.reported_resume.as_ref() == Some(&resume) {
             return false;
         }
@@ -2000,34 +2024,113 @@ impl TerminalState {
         self.reported_resume_revision
     }
 
-    fn is_opencode_integration(authority: &HookAuthority) -> bool {
-        (authority.source.as_str(), authority.agent_label.as_str())
-            == ("herdr:opencode", "opencode")
+    fn is_opencode_integration(source: &str, agent_label: &str) -> bool {
+        (source, agent_label) == ("herdr:opencode", "opencode")
+    }
+
+    /// The OpenCode session this pane would save, if that is what it holds.
+    fn opencode_session(&self) -> Option<crate::agent_resume::PersistedAgentSession> {
+        let (source, agent, kind, value) = self.current_session_identity_for_persistence()?;
+        Self::is_opencode_integration(&source, &agent).then_some(
+            crate::agent_resume::PersistedAgentSession {
+                source,
+                agent,
+                session_ref: crate::agent_resume::AgentSessionRef { kind, value },
+            },
+        )
+    }
+
+    /// An unknown label can belong to any program, so its command counts only
+    /// while that program is known to run here, or when something ties it to
+    /// OpenCode.
+    fn launches_opencode(&self, resume: &crate::agent_resume::ReportedAgentResume) -> bool {
+        resume.may_launch_opencode()
+            && (self.reported_resume_live
+                || resume.names_opencode()
+                || self
+                    .guarded_agent_sessions
+                    .iter()
+                    .any(|guarded| &guarded.resume == resume))
     }
 
     /// Drops the command once a different agent holds the pane. OpenCode started
-    /// by the reporter is not a different agent: its integration reports on its
-    /// own, and must not replace the launcher with a plain `opencode --session`.
+    /// by the reporter is not a different agent, and its session stays tied to
+    /// the command: whenever the pane holds that session, the command is what
+    /// resumes it, never a plain `opencode --session`.
     pub fn reconcile_reported_resume(&mut self) {
-        let Some(resume) = self.reported_resume.as_ref() else {
+        if self.reported_resume.is_none() && self.guarded_agent_sessions.is_empty() {
+            return;
+        }
+        let session = self.opencode_session();
+        if let Some(resume) = self.reported_resume.as_ref() {
+            let launches_opencode = self.launches_opencode(resume);
+            if launches_opencode && session.is_some() {
+                self.guard_opencode_session();
+                return;
+            }
+            let other_authority = self.hook_authority.as_ref().is_some_and(|authority| {
+                (authority.source != resume.source || authority.agent_label != resume.agent)
+                    && !(launches_opencode
+                        && Self::is_opencode_integration(&authority.source, &authority.agent_label))
+            });
+            let other_process = self.detected_agent.is_some_and(|agent| {
+                crate::detect::agent_label(agent) != resume.agent
+                    && !(launches_opencode && agent == Agent::OpenCode)
+            });
+            if !other_authority && !other_process {
+                return;
+            }
+        }
+        let guarding = session.and_then(|session| {
+            self.guarded_agent_sessions
+                .iter()
+                .find(|guarded| guarded.session == session)
+                .map(|guarded| guarded.resume.clone())
+        });
+        self.set_reported_resume(guarding);
+    }
+
+    /// Ties the reported command to the OpenCode session the pane holds.
+    fn guard_opencode_session(&mut self) {
+        let (Some(session), Some(resume)) = (self.opencode_session(), self.reported_resume.clone())
+        else {
             return;
         };
-        let wraps_opencode = resume.may_wrap_opencode();
-        let other_authority = self.hook_authority.as_ref().is_some_and(|authority| {
-            (authority.source != resume.source || authority.agent_label != resume.agent)
-                && !(wraps_opencode && Self::is_opencode_integration(authority))
-        });
-        let other_process = self.detected_agent.is_some_and(|agent| {
-            crate::detect::agent_label(agent) != resume.agent
-                && !(wraps_opencode && agent == Agent::OpenCode)
-        });
-        if other_authority || other_process {
-            self.set_reported_resume(None);
+        let guarded = crate::agent_resume::GuardedAgentSession { session, resume };
+        if self.guarded_agent_sessions.contains(&guarded) {
+            return;
         }
+        self.guarded_agent_sessions
+            .retain(|existing| existing.session != guarded.session);
+        self.guarded_agent_sessions.push(guarded);
+        self.reported_resume_revision += 1;
+    }
+
+    pub fn guarded_agent_sessions(&self) -> &[crate::agent_resume::GuardedAgentSession] {
+        &self.guarded_agent_sessions
+    }
+
+    /// Restores what was saved with the pane; call it after its session.
+    pub fn restore_guarded_agent_sessions(
+        &mut self,
+        guarded: Vec<crate::agent_resume::GuardedAgentSession>,
+    ) {
+        self.guarded_agent_sessions = guarded;
     }
 
     pub fn restore_reported_resume(&mut self, resume: crate::agent_resume::ReportedAgentResume) {
+        let may_launch_opencode = resume.may_launch_opencode();
         self.set_reported_resume(Some(resume));
+        self.reported_resume_live = false;
+        if may_launch_opencode {
+            self.guard_opencode_session();
+        }
+    }
+
+    /// Like `restore_reported_resume`, for a pane whose processes kept running.
+    pub fn adopt_reported_resume(&mut self, resume: crate::agent_resume::ReportedAgentResume) {
+        self.restore_reported_resume(resume);
+        self.reported_resume_live = true;
     }
 
     fn set_reported_resume(&mut self, resume: Option<crate::agent_resume::ReportedAgentResume>) {

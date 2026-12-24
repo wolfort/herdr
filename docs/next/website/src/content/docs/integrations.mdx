@@ -201,7 +201,7 @@ V1 TUI reporting follows the pane's selected session and its descendants. The pa
 
 Local V1 `opencode run` and `opencode --mini` retain their legacy server hooks; this change does not add pane-local lifecycle reporting to Mini/headless clients. After updating the integration, restart shared OpenCode servers as well as their TUIs so the old server reporter cannot overwrite pane-local state.
 
-The plugin reports lifecycle state and session identity while OpenCode runs inside a Herdr pane. After OpenCode emits a session-bearing event, Herdr can use the reported session id to resume the pane with `opencode --session <id>`. If a launcher reported its own [resume command](/docs/add-herdr-support/#report-the-resume-command), Herdr uses only that command until OpenCode exits, also when the command fails. Native screen manifest detection remains available when the plugin is not installed.
+The plugin reports lifecycle state and session identity while OpenCode runs inside a Herdr pane. After OpenCode emits a session-bearing event, Herdr can use the reported session id to resume the pane with `opencode --session <id>`. If a launcher reported its own [resume command](/docs/add-herdr-support/#report-the-resume-command), Herdr resumes the sessions opened under it in that pane only with that command, even after the command fails or another agent used the pane. Native screen manifest detection remains available when the plugin is not installed.
 
 ## Kilo Code CLI
 

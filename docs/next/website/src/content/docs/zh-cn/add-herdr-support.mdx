@@ -64,7 +64,7 @@ Herdr 窗格中的每个进程都会继承这些环境变量:
   -- my-agent --resume "$SESSION_ID" --model my-model
 ```
 
-命令可以附在任何一次状态上报中,只有会话变化时也可以用 `pane report-agent-session` 发送。每当智能体切换会话时,请重新上报。
+命令可以附在任何一次状态上报中,只有会话变化时也可以用 `pane report-agent-session` 发送。每当智能体切换会话时,请重新上报。启动 OpenCode 的启动器也是如此:Herdr 自带的集成会上报新会话,但不会上报你的命令,因此在启动器重新上报之前,Herdr 运行的仍是之前的命令。
 
 Herdr 服务器重启后,Herdr 会在同一目录中打开该窗格并在其中运行这条命令。命令必须遵守以下规则:
 
